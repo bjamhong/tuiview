@@ -201,23 +201,42 @@ fn notice(text: &str) {
 }
 
 /// Open the connection, prompting for a password only if the remote asks for one
-/// and none was supplied.
+/// and none was supplied, and for a Mac's host key the first time it is seen.
 ///
 /// The password is handed back to the connector rather than kept here, so that a
 /// reconnect an hour later needs no prompt.
 async fn connect<C: Connect>(remote: &mut C) -> Result<C::Backend> {
-    match remote.connect().await {
-        Ok(backend) => Ok(backend),
-        Err(ConnectError::NeedsPassword) => {
-            let password = crate::prompt_password(remote.address())?;
-            remote.use_password(password);
-            remote
-                .connect()
-                .await
-                .map_err(|err| anyhow::anyhow!("{err}"))
+    // Each round answers one question: the host key, then the password, then a
+    // retry or two for a mistyped one.
+    const ROUNDS: usize = 5;
+    for _ in 0..ROUNDS {
+        match remote.connect().await {
+            Ok(backend) => {
+                remote.after_connect()?;
+                return Ok(backend);
+            }
+            Err(ConnectError::NeedsPassword) => {
+                let password = crate::prompt_password(remote.address())?;
+                remote.use_password(password);
+            }
+            Err(ConnectError::BadPassword(why)) => {
+                crate::say(&why)?;
+                let password = crate::prompt_password(remote.address())?;
+                remote.use_password(password);
+            }
+            Err(ConnectError::UnknownHostKey { fingerprint, bits }) => {
+                if !crate::prompt_host_key(remote.address(), &fingerprint, bits)? {
+                    anyhow::bail!("the Mac's host key was not trusted");
+                }
+                remote.approve_host_key(fingerprint);
+            }
+            Err(ConnectError::Failed(err)) => return Err(err),
         }
-        Err(ConnectError::Failed(err)) => Err(err),
     }
+    anyhow::bail!(
+        "gave up connecting to {} after {ROUNDS} attempts",
+        remote.address()
+    )
 }
 
 struct Session<B: Backend> {

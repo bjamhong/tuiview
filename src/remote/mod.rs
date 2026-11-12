@@ -271,6 +271,16 @@ pub trait Connect {
     /// Supply the password the remote asked for, for this attempt and every later
     /// one.
     fn use_password(&mut self, password: String);
+
+    /// Trust the host key the remote presented, for this attempt and every later
+    /// one. It is remembered for good only once a login with it has succeeded.
+    fn approve_host_key(&mut self, _fingerprint: String) {}
+
+    /// Called once a connection succeeded, before the session starts drawing:
+    /// the place to remember what the user approved along the way.
+    fn after_connect(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Why a connection attempt did not produce a session.
@@ -279,6 +289,15 @@ pub enum ConnectError {
     /// The remote wants a password and none was supplied. The caller is expected
     /// to prompt and try again through [`Connect::use_password`].
     NeedsPassword,
+    /// The password was refused; the caller may prompt again.
+    BadPassword(String),
+    /// A Mac presented a host key nothing is pinned for. The caller is expected to
+    /// show the fingerprint, and if the user trusts it, try again through
+    /// [`Connect::approve_host_key`].
+    UnknownHostKey {
+        fingerprint: String,
+        bits: usize,
+    },
     Failed(anyhow::Error),
 }
 
@@ -286,6 +305,10 @@ impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConnectError::NeedsPassword => write!(f, "a password is required"),
+            ConnectError::BadPassword(why) => write!(f, "{why}"),
+            ConnectError::UnknownHostKey { fingerprint, .. } => {
+                write!(f, "unknown host key {fingerprint}")
+            }
             ConnectError::Failed(err) => write!(f, "{err:#}"),
         }
     }

@@ -173,10 +173,17 @@ impl FakeTerm {
 
         let raw_slave = slave.as_raw_fd();
         let mut cmd = Command::new(BIN);
+        // The fake servers listen on loopback, which is not a tailnet device, and
+        // nothing a test does should reach the real keychain or config directory.
+        cmd.env(
+            "XDG_CONFIG_HOME",
+            std::env::temp_dir().join(format!("tuiview-test-config-{}", std::process::id())),
+        );
         for (key, value) in env {
             cmd.env(key, value);
         }
         cmd.args(args)
+            .args(["--any-network", "--no-keychain"])
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));

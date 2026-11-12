@@ -15,8 +15,10 @@ use tokio::net::TcpStream;
 
 use super::{Connect, ConnectError, Input, Rect, ResizeStatus, Update};
 use crate::rfb::{
-    ClipboardCaps, PixelFormat, VncClient, VncConnector, VncEncoding, VncError, VncEvent, X11Event,
+    AppleAccount, ClipboardCaps, PixelFormat, VncClient, VncConnector, VncEncoding, VncError,
+    VncEvent, X11Event,
 };
+use crate::trust::{self, KnownHosts};
 
 /// How long to wait for the TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,20 +45,72 @@ pub struct Options {
     pub push: bool,
 }
 
+/// Where the password in hand came from, which decides what a refusal means and
+/// whether to offer to keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordSource {
+    /// `--password-file` or `VNC_PASSWORD`.
+    Given,
+    Keychain,
+    Prompted,
+}
+
 /// An RFB server, and what it takes to connect to it.
 pub struct Vnc {
     addr: String,
     password: Option<String>,
+    password_source: Option<PasswordSource>,
     opts: Options,
+    /// The account to log in as on a Mac.
+    user: Option<String>,
+    /// Keep a prompted Mac password in the keychain if the user agrees.
+    use_keychain: bool,
+    known_hosts: Option<KnownHosts>,
+    /// The pin for this host, from `known_hosts` or approved in this run.
+    host_key_pin: Option<String>,
+    /// The pin was approved in this run and is not saved yet.
+    pin_is_new: bool,
 }
 
 impl Vnc {
     pub fn new(addr: String, password: Option<String>, opts: Options) -> Self {
+        let password_source = password.as_ref().map(|_| PasswordSource::Given);
         Self {
             addr,
             password,
+            password_source,
             opts,
+            user: None,
+            use_keychain: false,
+            known_hosts: None,
+            host_key_pin: None,
+            pin_is_new: false,
         }
+    }
+
+    /// Log in to a Mac as `user`, with pins from `known_hosts` and, when
+    /// `use_keychain`, a password from the keychain.
+    pub fn with_account(
+        mut self,
+        user: Option<String>,
+        known_hosts: Option<KnownHosts>,
+        use_keychain: bool,
+    ) -> Result<Self> {
+        if let Some(hosts) = &known_hosts {
+            self.host_key_pin = hosts.get(&self.addr)?;
+        }
+        if use_keychain
+            && self.password.is_none()
+            && let Some(user) = &user
+            && let Some(password) = trust::keychain_get(user, &self.addr)
+        {
+            self.password = Some(password);
+            self.password_source = Some(PasswordSource::Keychain);
+        }
+        self.user = user;
+        self.known_hosts = known_hosts;
+        self.use_keychain = use_keychain;
+        Ok(self)
     }
 }
 
@@ -69,6 +123,37 @@ impl Connect for Vnc {
 
     fn use_password(&mut self, password: String) {
         self.password = Some(password);
+        self.password_source = Some(PasswordSource::Prompted);
+    }
+
+    fn approve_host_key(&mut self, fingerprint: String) {
+        self.host_key_pin = Some(fingerprint);
+        self.pin_is_new = true;
+    }
+
+    fn after_connect(&mut self) -> Result<()> {
+        if self.pin_is_new
+            && let (Some(hosts), Some(pin)) = (&self.known_hosts, &self.host_key_pin)
+        {
+            // Only now: the Mac has proved it holds the account's verifier, which a
+            // key substituted on the way could not do.
+            hosts.set(&self.addr, pin)?;
+            self.pin_is_new = false;
+        }
+        if self.use_keychain
+            && self.password_source == Some(PasswordSource::Prompted)
+            && let (Some(user), Some(password)) = (&self.user, &self.password)
+        {
+            let question = format!(
+                "Keep the password for {user}@{} in your keychain?",
+                self.addr
+            );
+            if crate::prompt_yes_no(&question, true)? {
+                trust::keychain_set(user, &self.addr, password)?;
+            }
+            self.password_source = Some(PasswordSource::Keychain);
+        }
+        Ok(())
     }
 
     async fn connect(&self) -> Result<Self::Backend, ConnectError> {
@@ -81,6 +166,19 @@ impl Connect for Vnc {
                 Ok(VncBackend::new(client, size, self.opts))
             }
             Err(VncError::NoPassword) => Err(ConnectError::NeedsPassword),
+            Err(VncError::HostKeyUnknown { fingerprint, bits }) => {
+                Err(ConnectError::UnknownHostKey { fingerprint, bits })
+            }
+            // Refused passwords can be asked for again, unless they were given on
+            // the command line, where asking would surprise a script.
+            Err(VncError::AuthFailed(why))
+                if self.password_source != Some(PasswordSource::Given) =>
+            {
+                Err(ConnectError::BadPassword(why))
+            }
+            Err(VncError::WrongPassword) if self.password_source != Some(PasswordSource::Given) => {
+                Err(ConnectError::BadPassword("wrong password".into()))
+            }
             Err(err) => Err(ConnectError::Failed(
                 anyhow::anyhow!("{err}").context(format!("connecting to {}", self.addr)),
             )),
@@ -100,6 +198,11 @@ impl Vnc {
         let password = self.password.clone();
         VncConnector::new(stream)
             .set_auth_method(async move { password.ok_or(VncError::NoPassword) })
+            // Only used if the server turns out to be a Mac.
+            .set_apple_account(AppleAccount {
+                username: self.user.clone().unwrap_or_default(),
+                host_key_pin: self.host_key_pin.clone(),
+            })
             // Order is preference order. Tight first: it is what every modern server
             // does best, and its JPEG rectangles are the cheapest way to move a busy
             // screen.

@@ -8,13 +8,30 @@ use clap::{Parser, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(name = "tuiview", version, about, long_about = None)]
 pub struct Args {
-    /// VNC server to connect to, as `host`, `host:port` or `host::port`.
+    /// Server to connect to, as `[user@]host`, `host:display` or `host::port`.
     ///
     /// A bare `host` uses port 5900. A single colon is interpreted the way every
     /// other VNC client does it: `host:1` means display 1, i.e. port 5901. Use a
-    /// double colon to give a raw port number: `host::5900`.
-    #[arg(value_name = "HOST[:DISPLAY]", required_unless_present_any = ["print_caps", "test_pattern"])]
+    /// double colon to give a raw port number: `host::5900`. A Mac needs the name
+    /// of an account on it, given as `user@host` (or with --user). A `vnc://`
+    /// prefix is accepted, so the same address works with `open`.
+    #[arg(value_name = "[USER@]HOST[:DISPLAY]", required_unless_present_any = ["print_caps", "test_pattern"])]
     pub server: Option<String>,
+
+    /// The account to log in as on a Mac, if not given as `user@host`.
+    #[arg(long, value_name = "NAME")]
+    pub user: Option<String>,
+
+    /// Connect even when the server is not one of your Tailscale devices.
+    ///
+    /// By default tuiview connects only to tailnet devices: Tailscale encrypts the
+    /// link and proves which machine is at the other end.
+    #[arg(long)]
+    pub any_network: bool,
+
+    /// Neither read a Mac password from the keychain nor offer to keep one there.
+    #[arg(long)]
+    pub no_keychain: bool,
 
     /// Read the VNC password from this file (first line, trailing newline stripped).
     #[arg(long, value_name = "PATH")]
@@ -192,17 +209,46 @@ pub enum Transfer {
 
 impl Args {
     /// Resolve the `host[:display]` argument into a socket address string.
+    #[allow(dead_code)]
     pub fn server_addr(&self) -> anyhow::Result<String> {
+        Ok(self.server_user_and_addr()?.1)
+    }
+
+    /// The account (from `user@host` or --user) and `host:port`.
+    pub fn server_user_and_addr(&self) -> anyhow::Result<(Option<String>, String)> {
         let spec = self
             .server
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("no server given"))?;
-        parse_server(spec)
+        let (user, host) = split_user(spec);
+        let user = match (user, &self.user) {
+            (Some(u), Some(flag)) if u != *flag => {
+                anyhow::bail!("two accounts given: {u} in the address and {flag} with --user")
+            }
+            (Some(u), _) => Some(u),
+            (None, flag) => flag.clone(),
+        };
+        Ok((user, parse_server(host)?))
     }
 
     /// The prefix key as a control byte, e.g. `a` -> 0x01.
     pub fn prefix_char(&self) -> char {
         self.prefix.to_ascii_lowercase()
+    }
+}
+
+/// Split `vnc://user@host...` into the account, if there is one, and the rest.
+///
+/// The last `@` before the host decides, so an account name with an `@` in it
+/// (an email-style Apple account) still works.
+fn split_user(spec: &str) -> (Option<String>, &str) {
+    let spec = spec.trim();
+    let spec = spec.strip_prefix("vnc://").unwrap_or(spec);
+    let spec = spec.trim_end_matches('/');
+    match spec.rsplit_once('@') {
+        Some((user, host)) if !user.is_empty() => (Some(user.to_string()), host),
+        Some((_, host)) => (None, host),
+        None => (None, spec),
     }
 }
 

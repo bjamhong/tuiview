@@ -8,6 +8,7 @@ mod render;
 mod rfb;
 mod session;
 mod term;
+mod trust;
 mod ui;
 
 use std::io::Write;
@@ -67,8 +68,22 @@ fn run(args: &Args) -> Result<()> {
         return app::run_test_pattern(args, &caps, &guard);
     }
 
-    let addr = args.server_addr()?;
+    let (user, addr) = args.server_user_and_addr()?;
     let password = resolve_password(args)?;
+
+    // Tailscale is what encrypts the link end to end and proves which machine is
+    // at the other end, so by default nothing else is connected to.
+    if !args.any_network {
+        let device = trust::require_tailnet(&addr)?;
+        tracing::info!(%addr, %device, "the server is a tailnet device");
+    }
+    let known_hosts = match trust::KnownHosts::open() {
+        Ok(hosts) => Some(hosts),
+        Err(err) => {
+            tracing::warn!("host keys will not be remembered: {err:#}");
+            None
+        }
+    };
 
     // The session is the only part that needs async, so the runtime is built here
     // rather than wrapping main: --print-caps and --test-pattern stay synchronous.
@@ -87,7 +102,8 @@ fn run(args: &Args) -> Result<()> {
             clipboard: !args.no_clipboard,
             push: !args.no_push,
         },
-    );
+    )
+    .with_account(user, known_hosts, !args.no_keychain)?;
     runtime.block_on(session::run(args, &caps, &guard, &mut vnc))
 }
 
@@ -121,7 +137,9 @@ pub fn prompt_password(addr: &str) -> Result<String> {
     write!(out, "Password for {addr}: ")?;
     out.flush()?;
 
-    let mut password = String::new();
+    // Bytes, not chars: a password is UTF-8 like everything else, and pushing
+    // each byte as a char would turn "é" into two Latin-1 characters.
+    let mut password: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     let mut stdin = std::io::stdin();
     loop {
@@ -136,14 +154,67 @@ pub fn prompt_password(addr: &str) -> Result<String> {
                 anyhow::bail!("cancelled");
             }
             0x7f | 0x08 => {
-                password.pop();
+                // Remove a whole character, continuation bytes included.
+                while let Some(b) = password.pop() {
+                    if b & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
             }
-            b => password.push(b as char),
+            b => password.push(b),
         }
     }
     write!(out, "\r\n")?;
     out.flush()?;
-    Ok(password)
+    String::from_utf8(password).map_err(|_| anyhow::anyhow!("the password was not valid UTF-8"))
+}
+
+/// Print a line before the session starts. Raw mode is on, so the carriage
+/// return is ours to send.
+pub fn say(text: &str) -> Result<()> {
+    let mut out = std::io::stdout();
+    write!(out, "{}\r\n", text.replace('\n', "\r\n"))?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Ask a yes-or-no question on the terminal. Enter takes `default`.
+pub fn prompt_yes_no(question: &str, default: bool) -> Result<bool> {
+    use std::io::Read;
+    let mut out = std::io::stdout();
+    let hint = if default { "[Y/n]" } else { "[y/N]" };
+    write!(out, "{question} {hint} ")?;
+    out.flush()?;
+    let mut byte = [0u8; 1];
+    let mut stdin = std::io::stdin();
+    let answer = loop {
+        if stdin.read(&mut byte)? == 0 {
+            break default;
+        }
+        match byte[0] {
+            b'y' | b'Y' => break true,
+            b'n' | b'N' => break false,
+            b'\r' | b'\n' => break default,
+            0x03 | 0x04 => {
+                writeln!(out, "\r")?;
+                anyhow::bail!("cancelled");
+            }
+            _ => {}
+        }
+    };
+    write!(out, "{}\r\n", if answer { "yes" } else { "no" })?;
+    out.flush()?;
+    Ok(answer)
+}
+
+/// Show a Mac's host key the first time it is seen and ask whether to trust it.
+pub fn prompt_host_key(addr: &str, fingerprint: &str, bits: usize) -> Result<bool> {
+    say(&format!(
+        "The Mac at {addr} presented a host key this computer has not seen before.\n\
+         {bits}-bit RSA, SHA-256 fingerprint:\n  {fingerprint}\n\
+         It is remembered only after a login with it succeeds."
+    ))?;
+    prompt_yes_no("Trust it and continue?", false)
 }
 
 fn print_caps(caps: &caps::Caps, metrics: &Metrics) {
