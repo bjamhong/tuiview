@@ -253,6 +253,11 @@ impl InputMapper {
         // to infer them from each event's modifier set.
         if !self.expect_releases {
             self.sync_modifiers(&mut out, ev.modifiers);
+        } else if ev.kind != KeyEventKind::Release && !matches!(ev.code, KeyCode::Modifier(_)) {
+            // One that can still sends a key whose modifier was never pressed when the
+            // key is typed for someone rather than on a keyboard, as `rex send-key
+            // cmd+r` does. Without this the Mac gets a bare `r`.
+            self.press_missing_modifiers(&mut out, ev.modifiers);
         }
 
         match ev.kind {
@@ -263,7 +268,14 @@ impl InputMapper {
                     self.release(&mut out, sym);
                 }
             }
-            KeyEventKind::Release => self.release(&mut out, sym),
+            KeyEventKind::Release => {
+                self.release(&mut out, sym);
+                if self.expect_releases {
+                    // A modifier pressed for this key goes with it, or every later
+                    // click would carry it.
+                    self.release_synthesised(&mut out);
+                }
+            }
         }
 
         if out.is_empty() {
@@ -275,14 +287,7 @@ impl InputMapper {
 
     /// Bring the remote's modifier state in line with the reported bitmask.
     fn sync_modifiers(&mut self, out: &mut Vec<Key>, want: KeyModifiers) {
-        for (flag, sym) in [
-            (KeyModifiers::SHIFT, bitmask::SHIFT),
-            (KeyModifiers::CONTROL, bitmask::CONTROL),
-            (KeyModifiers::ALT, bitmask::ALT),
-            (KeyModifiers::SUPER, bitmask::SUPER),
-            (KeyModifiers::HYPER, bitmask::HYPER),
-            (KeyModifiers::META, bitmask::META),
-        ] {
+        for (flag, sym, _) in bitmask::ALL {
             let wanted = want.contains(flag);
             if wanted != self.synthesised.contains(flag) {
                 if wanted {
@@ -293,6 +298,28 @@ impl InputMapper {
                 self.synthesised.set(flag, wanted);
             }
         }
+    }
+
+    /// Press each modifier in the bitmask that neither of its keys holds down.
+    fn press_missing_modifiers(&mut self, out: &mut Vec<Key>, want: KeyModifiers) {
+        for (flag, sym, keys) in bitmask::ALL {
+            let held =
+                self.synthesised.contains(flag) || keys.iter().any(|k| self.held.contains(k));
+            if want.contains(flag) && !held {
+                self.press(out, sym);
+                self.synthesised.insert(flag);
+            }
+        }
+    }
+
+    /// Let go of the modifiers pressed by `press_missing_modifiers`.
+    fn release_synthesised(&mut self, out: &mut Vec<Key>) {
+        for (flag, sym, _) in bitmask::ALL {
+            if self.synthesised.contains(flag) {
+                self.release(out, sym);
+            }
+        }
+        self.synthesised = KeyModifiers::NONE;
     }
 
     fn press(&mut self, out: &mut Vec<Key>, sym: u32) {
@@ -618,6 +645,37 @@ mod tests {
                 keysym: bitmask::SHIFT,
                 down: false
             }
+        );
+    }
+
+    #[test]
+    fn a_modifier_only_in_the_bitmask_is_pressed_around_its_key() {
+        // What `rex send-key cmd+r` sends: R with Super set, and no Super key.
+        let mut input = InputMapper::new('a', true, true);
+        let cmd_r = |kind| key(KeyCode::Char('r'), kind, KeyModifiers::SUPER);
+        let down = |keysym| Key { keysym, down: true };
+        let up = |keysym| Key {
+            keysym,
+            down: false,
+        };
+
+        assert_eq!(
+            input.on_key(cmd_r(KeyEventKind::Press)),
+            KeyOutcome::Keys(vec![down(bitmask::SUPER), down(0x72)])
+        );
+        assert_eq!(
+            input.on_key(cmd_r(KeyEventKind::Repeat)),
+            KeyOutcome::Keys(vec![down(0x72)]),
+            "a repeat must not press Super again"
+        );
+        assert_eq!(
+            input.on_key(cmd_r(KeyEventKind::Release)),
+            KeyOutcome::Keys(vec![up(0x72), up(bitmask::SUPER)]),
+            "Super goes up with the key, or the next click is a Cmd-click"
+        );
+        assert_eq!(
+            input.on_key(press(KeyCode::Char('r'))),
+            KeyOutcome::Keys(vec![down(0x72)])
         );
     }
 
