@@ -1,0 +1,31 @@
+#!/bin/sh
+# Open tuiview in a Rex pane beside the current one.
+#
+#   tuiview-pane mac@my-mac                 # pane to the right, half the width
+#   TUIVIEW_PANE_RATIO=40 tuiview-pane ...  # narrower
+#   TUIVIEW_PANE_SPLIT=below tuiview-pane ...
+#
+# Everything after the script name is passed to tuiview. The pane splits the one
+# this script runs in ($REX_BLOCK); outside Rex it just runs tuiview here.
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    echo "usage: tuiview-pane [user@]host [tuiview options]" >&2
+    exit 2
+fi
+
+tuiview_bin=${TUIVIEW_BIN:-$(command -v tuiview || true)}
+if [ -z "$tuiview_bin" ]; then
+    echo "tuiview-pane: tuiview is not on PATH (cargo install --path . from the repo)" >&2
+    exit 1
+fi
+
+if [ -z "${REX_SESSION:-}" ] || [ -z "${REX_BLOCK:-}" ] || ! command -v rex >/dev/null 2>&1; then
+    exec "$tuiview_bin" "$@"
+fi
+
+exec rex split -s "$REX_SESSION" -b "$REX_BLOCK" \
+    --split="${TUIVIEW_PANE_SPLIT:-right}" \
+    --ratio "${TUIVIEW_PANE_RATIO:-50}" \
+    --label "screen: $1" \
+    -- "$tuiview_bin" "$@"
