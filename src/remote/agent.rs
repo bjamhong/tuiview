@@ -27,6 +27,10 @@ pub enum AgentEvent {
     /// The Mac's screen locked (true) or unlocked (false). A locked screen cannot be
     /// captured, so Screen Sharing has to show it.
     Locked(bool),
+    /// An answer to `AgentStream::ping`: how far the Mac's clock is ahead of this
+    /// one, as measured over a round trip of `rtt_us`. The shortest trip is the best
+    /// measure.
+    Clock { offset_us: i64, rtt_us: u64 },
     /// The stream ended, and why.
     Gone(String),
 }
@@ -36,12 +40,25 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// What it took: its size compressed, decoding it here, and what the agent said.
+    pub cost: FrameCost,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FrameCost {
+    pub bytes: usize,
+    pub keyframe: bool,
+    pub decode: std::time::Duration,
+    /// When the Mac captured it, in microseconds since the Unix epoch, by its clock.
+    pub captured_us: u64,
+    pub info: Option<FrameInfo>,
 }
 
 /// Run on the Mac by `ssh`: start the agent in the login session, wait for its socket
-/// in this user's private temporary directory, and join it. Fixed text: nothing from
-/// the command line or the network is put into it.
-const REMOTE: &str = r#"T=$(getconf DARWIN_USER_TEMP_DIR); S="${T}tuiview-agent.sock"
+/// in this user's private temporary directory, and join it. The socket is named for
+/// this shell, so two viewers starting at once each get their own agent. Fixed text:
+/// nothing from the command line or the network is put into it.
+const REMOTE: &str = r#"T=$(getconf DARWIN_USER_TEMP_DIR); S="${T}tuiview-agent-$$.sock"
 L="$HOME/Library/Logs/tuiview"; mkdir -p "$L"
 rm -f "$S"
 open -n -g "$HOME/Applications/tuiview-agent.app" --stdout "$L/agent.log" --stderr "$L/agent.log" --args --serve "$S" || exit 1
@@ -57,15 +74,126 @@ pub struct AgentStream {
     bitrate: u32,
 }
 
-/// A CONFIG message: frames per second and bits per second; the pointer is ours to draw.
-fn config_message(fps: u32, bitrate: u32) -> Vec<u8> {
+/// CONFIG flag: no video, only pictures.
+const PICTURES_ONLY: u8 = 2;
+
+/// A CONFIG message: frames per second, bits per second and flags. The pointer is
+/// always ours to draw.
+fn config_message(fps: u32, bitrate: u32, flags: u8) -> Vec<u8> {
     let mut config = vec![1u8];
     config.extend_from_slice(&(fps.clamp(1, 120) as u16).to_be_bytes());
     config.extend_from_slice(&bitrate.to_be_bytes());
-    config.push(0);
-    let mut message = (config.len() as u32).to_be_bytes().to_vec();
-    message.extend_from_slice(&config);
+    config.push(flags);
+    message(&config)
+}
+
+/// Frame a message: a u32 length, then the kind and body.
+fn message(kind_and_body: &[u8]) -> Vec<u8> {
+    let mut message = (kind_and_body.len() as u32).to_be_bytes().to_vec();
+    message.extend_from_slice(kind_and_body);
     message
+}
+
+/// Start `ssh HOST` running the agent, its stream on the child's stdin and stdout.
+fn spawn_agent(host: &str) -> Result<Child> {
+    if host.starts_with('-') {
+        bail!("an SSH destination cannot start with '-': {host}");
+    }
+    Ok(Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-T",
+            "--",
+            host,
+            REMOTE,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?)
+}
+
+/// A lossless picture of the whole display on `host`, as a PNG, with the pointer in it
+/// if `pointer`. Blocks until it arrives.
+pub fn snapshot(host: &str, pointer: bool) -> Result<Vec<u8>> {
+    let mut child = spawn_agent(host)?;
+    let result = (|| {
+        let mut stdin = child.stdin.take().expect("piped");
+        let mut stdout = child.stdout.take().expect("piped");
+        stdin.write_all(&config_message(1, 1_000_000, PICTURES_ONLY))?;
+        stdin.write_all(&message(&[2, u8::from(pointer)]))?;
+        stdin.flush()?;
+        let mut header = [0u8; 5];
+        loop {
+            stdout
+                .read_exact(&mut header)
+                .map_err(|_| anyhow::anyhow!("the agent closed before sending a picture"))?;
+            let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+            if !(1..=256 << 20).contains(&length) {
+                bail!("a message of {length} bytes from the agent");
+            }
+            let mut body = vec![0u8; length - 1];
+            stdout.read_exact(&mut body)?;
+            if header[4] == 5 {
+                if body.is_empty() {
+                    bail!(
+                        "the agent could not take a picture; see ~/Library/Logs/tuiview/agent.log on the Mac"
+                    );
+                }
+                return Ok(body);
+            }
+        }
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// A test scene the agent can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Scene {
+    /// Coloured stripes: the whole screen changes every frame.
+    Stripes,
+    /// A small square moving about: a small part does.
+    Square,
+}
+
+/// Show `scene` on `host` for `seconds`, over everything else, then take it down.
+pub fn show_scene(host: &str, scene: Scene, seconds: u32) -> Result<()> {
+    if host.starts_with('-') {
+        bail!("an SSH destination cannot start with '-': {host}");
+    }
+    let name = match scene {
+        Scene::Stripes => "stripes",
+        Scene::Square => "square",
+    };
+    // Only fixed words and a number go into the command.
+    let remote = format!(
+        "open -n -g \"$HOME/Applications/tuiview-agent.app\" --args --scene {name} --seconds {}",
+        seconds.clamp(1, 600)
+    );
+    let status = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-T",
+            "--",
+            host,
+            &remote,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        bail!("could not start the {name} scene on {host}");
+    }
+    Ok(())
 }
 
 impl AgentStream {
@@ -77,27 +205,10 @@ impl AgentStream {
         bitrate: u32,
         tx: tokio::sync::mpsc::Sender<AgentEvent>,
     ) -> Result<Self> {
-        if host.starts_with('-') {
-            bail!("an SSH destination cannot start with '-': {host}");
-        }
-        let mut child = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "-T",
-                "--",
-                host,
-                REMOTE,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = spawn_agent(host)?;
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = child.stdout.take().expect("piped");
-        stdin.write_all(&config_message(fps, bitrate))?;
+        stdin.write_all(&config_message(fps, bitrate, 0))?;
         stdin.flush()?;
 
         let child = Arc::new(Mutex::new(child));
@@ -117,13 +228,25 @@ impl AgentStream {
         })
     }
 
+    /// Ask the agent what time it is, to learn how far apart the two clocks are; the
+    /// answer comes back as `AgentEvent::Clock`.
+    pub fn ping(&self) {
+        let mut ping = vec![3u8];
+        ping.extend_from_slice(&now_us().to_be_bytes());
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let _ = stdin
+                .write_all(&message(&ping))
+                .and_then(|()| stdin.flush());
+        }
+    }
+
     /// Ask the agent for at most `fps` frames a second from now on, with the bitrate cut
     /// in proportion: the same quality a frame, fewer frames.
     pub fn set_frame_rate(&self, fps: u32) {
         let bitrate = (u64::from(self.bitrate) * u64::from(fps.max(1)) / 60).max(1_000_000) as u32;
         if let Ok(mut stdin) = self.stdin.lock() {
             let sent = stdin
-                .write_all(&config_message(fps, bitrate))
+                .write_all(&config_message(fps, bitrate, 0))
                 .and_then(|()| stdin.flush());
             if let Err(err) = sent {
                 tracing::warn!("could not tell tuiview-agent the frame rate: {err}");
@@ -143,14 +266,14 @@ impl Drop for AgentStream {
 
 /// What the agent said about the frame that follows (an INFO message).
 #[derive(Debug, Clone, PartialEq)]
-struct FrameInfo {
+pub struct FrameInfo {
     /// From the screen's update to the encoder, on the Mac.
-    waited_us: u32,
-    encode_us: u32,
+    pub waited_us: u32,
+    pub encode_us: u32,
     /// macOS's scale factor for the display.
-    scale: f64,
+    pub scale: f64,
     /// What macOS said changed, as x, y, width, height.
-    rects: Vec<[u16; 4]>,
+    pub rects: Vec<[u16; 4]>,
 }
 
 impl FrameInfo {
@@ -207,15 +330,30 @@ fn read_stream(stdout: &mut impl Read, tx: &tokio::sync::mpsc::Sender<AgentEvent
             2 if body.len() >= 9 => {
                 let started = std::time::Instant::now();
                 let frame = decoder.decode(&body[9..])?;
+                let cost = FrameCost {
+                    bytes: body.len() - 9,
+                    keyframe: body[0] & 1 == 1,
+                    decode: started.elapsed(),
+                    captured_us: u64::from_be_bytes(body[1..9].try_into().unwrap()),
+                    info: info.take(),
+                };
                 if crate::stats::enabled() {
-                    record_frame(&body, info.take(), started.elapsed(), frame.is_some());
+                    record_frame(&cost, frame.is_some());
                 }
-                frame.map(AgentEvent::Frame)
+                frame.map(|mut frame| {
+                    frame.cost = cost;
+                    AgentEvent::Frame(frame)
+                })
             }
             3 if !body.is_empty() => Some(AgentEvent::Locked(body[0] == 1)),
             4 => {
                 info = FrameInfo::parse(&body);
                 None
+            }
+            6 if body.len() >= 16 => {
+                let sent = u64::from_be_bytes(body[..8].try_into().unwrap());
+                let theirs = u64::from_be_bytes(body[8..16].try_into().unwrap());
+                Some(clock(sent, theirs, now_us()))
             }
             _ => None,
         };
@@ -227,23 +365,36 @@ fn read_stream(stdout: &mut impl Read, tx: &tokio::sync::mpsc::Sender<AgentEvent
     }
 }
 
-/// An `agent_frame` stats record, for the VIDEO message `body`.
-fn record_frame(body: &[u8], info: Option<FrameInfo>, decode: std::time::Duration, decoded: bool) {
-    let captured = u64::from_be_bytes(body[1..9].try_into().unwrap());
-    let now = std::time::SystemTime::now()
+/// What a PONG says: the agent read its clock at `theirs`, taken to be halfway between
+/// our `sent` and `back`.
+fn clock(sent: u64, theirs: u64, back: u64) -> AgentEvent {
+    let midway = (sent + back) / 2;
+    AgentEvent::Clock {
+        offset_us: theirs as i64 - midway as i64,
+        rtt_us: back.saturating_sub(sent),
+    }
+}
+
+/// Microseconds since the Unix epoch, by this machine's clock.
+pub fn now_us() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(crate::stats::micros)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// An `agent_frame` stats record.
+fn record_frame(cost: &FrameCost, decoded: bool) {
     let mut fields = serde_json::json!({
-        "bytes": body.len() - 9,
-        "key": body[0] & 1 == 1,
-        "decode_us": crate::stats::micros(decode),
+        "bytes": cost.bytes,
+        "key": cost.keyframe,
+        "decode_us": crate::stats::micros(cost.decode),
         "decoded": decoded,
         // From capture on the Mac to decoded here. Two clocks, so only as good as
         // their agreement.
-        "age_us": now.saturating_sub(captured),
+        "age_us": now_us().saturating_sub(cost.captured_us),
     });
-    if let Some(info) = info {
+    if let Some(info) = &cost.info {
         fields["waited_us"] = info.waited_us.into();
         fields["encode_us"] = info.encode_us.into();
         fields["scale"] = info.scale.into();
@@ -405,6 +556,7 @@ extern "C" fn on_decoded(
                 width: width as u32,
                 height: height as u32,
                 bgra,
+                cost: FrameCost::default(),
             });
         }
         CVPixelBufferUnlockBaseAddress(image, LOCK_READ_ONLY);
@@ -642,6 +794,17 @@ mod tests {
             nals,
             vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]
         );
+    }
+
+    #[test]
+    fn a_pong_puts_the_macs_reading_halfway_through_the_round_trip() {
+        match clock(1_000_000, 1_004_000 - 23_500, 1_008_000) {
+            AgentEvent::Clock { offset_us, rtt_us } => {
+                assert_eq!(offset_us, -23_500);
+                assert_eq!(rtt_us, 8_000);
+            }
+            other => panic!("expected a clock, got {other:?}"),
+        }
     }
 
     #[test]

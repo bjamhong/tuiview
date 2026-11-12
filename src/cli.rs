@@ -95,6 +95,28 @@ pub struct Args {
     #[arg(long, value_name = "SSH_HOST")]
     pub agent: Option<String>,
 
+    /// Save a lossless PNG of the whole screen to PATH through tuiview-agent (needs
+    /// --agent), readable only by you, and exit. No Screen Sharing connection: the
+    /// Mac's lock and anyone viewing it are left alone.
+    #[arg(long, value_name = "PATH", requires = "agent")]
+    pub screenshot: Option<PathBuf>,
+
+    /// With --screenshot, include the pointer.
+    #[arg(long, requires = "screenshot")]
+    pub screenshot_pointer: bool,
+
+    /// Measure tuiview-agent's picture path for this many seconds (needs --agent) and
+    /// print a summary: frame rate, bitrate, encode and decode times, what changed.
+    /// No Screen Sharing connection and no terminal output; add --stats for every frame.
+    #[arg(long, value_name = "SECONDS", requires = "agent",
+          value_parser = clap::value_parser!(u32).range(1..=600))]
+    pub bench: Option<u32>,
+
+    /// With --bench, show this test scene on the Mac while measuring. It covers the
+    /// screen, so anyone watching it sees it, and takes itself down afterwards.
+    #[arg(long, value_enum, requires = "bench")]
+    pub scene: Option<crate::remote::agent::Scene>,
+
     /// Zoom while the pane is shown on a phone or tablet, kept apart from --zoom. At a
     /// whole 200% or 300% the terminal does the enlarging, so it sends a quarter or a
     /// ninth of the pixels.

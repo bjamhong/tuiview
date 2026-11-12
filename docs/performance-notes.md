@@ -50,6 +50,18 @@ change.
   app 44% and its server 19%; the agent was not among the Mac mini's five busiest
   processes.
 
+- **tuiview-agent's path on its own (2026-11-12, `--bench 8 --scene stripes`, no
+  terminal).** The whole 824x1040 screen changing every frame: 52 frames a second at
+  about 2 Mbit/s. Encoding takes about 8 ms a frame on the Mac and decoding 2-3 ms here.
+  From capture on the Mac to a decoded picture here: 21 ms median, 54 ms at the 95th
+  percentile, once corrected for the Mac's clock running 23.6 ms behind (measured over
+  the stream itself, to within 3 ms). Taking a screenshot during a run stalled the video
+  once for about half a second; the frames queued behind it then arrived together.
+- **An idle screen sends next to nothing.** With nothing moving, the agent sent 2 frames
+  in 54 seconds, and macOS reported only the menu bar's clock as changed. A stretch
+  just after an unlock, before these figures existed, showed about 32 small changes a
+  second whose source was not identified.
+
 ## Apple's protocol
 
 1. **Pulled, not pushed (protocol).** A Mac keeps one update request at a time, and

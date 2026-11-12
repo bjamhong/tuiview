@@ -755,6 +755,7 @@ impl VncBackend {
                 tracing::info!("tuiview-agent is capturing {w}x{h}");
                 None
             }
+            AgentEvent::Clock { .. } => None,
             AgentEvent::Locked(locked) => {
                 tracing::info!(
                     "the Mac's screen {}",

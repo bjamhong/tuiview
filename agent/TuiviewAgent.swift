@@ -8,6 +8,9 @@
 //   tuiview-agent --request-permissions    ask for Screen Recording and Accessibility
 //   tuiview-agent --status                 report them
 //   tuiview-agent --serve SOCKET           serve one viewer on SOCKET
+//   tuiview-agent --scene NAME --seconds N show a test scene for N seconds: stripes
+//                                          (the whole screen changes every frame) or
+//                                          square (a small part does)
 //
 // Started with `open` on its app bundle, so that macOS knows it as itself: a copy run
 // from an SSH session would be checked as SSH.
@@ -21,13 +24,23 @@
 //             VIDEO), u32 microseconds from the screen's update to the encoder, u32
 //             microseconds encoding, u16 macOS's scale factor x100, u16 count, then count
 //             rectangles of u16 x, y, width, height: what macOS says changed
+//   5 PICTURE a PNG of the whole display, answering SNAPSHOT; empty if it failed
+//   6 PONG    u64 the PING's time, u64 this Mac's time, both microseconds since the
+//             Unix epoch: with the round trip, how far apart the two clocks are
 // Viewer to agent:
 //   1 CONFIG  u16 frames per second, u32 bits per second, u8 flags (1: draw the
-//             pointer into the picture; a viewer drawing its own leaves it clear)
+//             pointer into the picture; a viewer drawing its own leaves it clear;
+//             2: no video, for a viewer that only wants pictures)
+//   2 SNAPSHOT u8 flags (1: include the pointer)
+//   3 PING    u64 the viewer's time in microseconds since the Unix epoch
+//
+// Video starts with the first CONFIG, or after a second without one.
 
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreMedia
+import ImageIO
 import Foundation
 import ScreenCaptureKit
 import VideoToolbox
@@ -336,6 +349,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var fps = 30
     var bitrate = 8_000_000
     var cursor = true
+    /// Whether the viewer wants video, or only pictures.
+    var video = true
     private var stream: SCStream?
     private var encoder: Encoder?
     private var size = (0, 0)
@@ -348,9 +363,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Capture the main display at its current size, replacing any capture already
     /// running: a viewer resizing the display through Screen Sharing ends here.
     func restart() async {
-        if let stream { try? await stream.stopCapture() }
-        stream = nil
-        encoder = nil
+        await stop()
+        guard video else { return }
         let (w, h) = mainDisplayPixels()
         size = (w, h)
         do {
@@ -380,6 +394,41 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             log("capturing \(w)x\(h) at up to \(fps) fps, \(bitrate / 1000) kbit/s")
         } catch {
             log("capture failed: \(error)")
+        }
+    }
+
+    func stop() async {
+        if let stream { try? await stream.stopCapture() }
+        stream = nil
+        encoder = nil
+    }
+
+    /// Send a lossless picture of the whole display, as a PNG.
+    func snapshot(pointer: Bool) async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first
+            else { throw NSError(domain: "tuiview-agent", code: 1) }
+            let (w, h) = mainDisplayPixels()
+            let config = SCStreamConfiguration()
+            config.width = w
+            config.height = h
+            config.showsCursor = pointer
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: config)
+            let png = NSMutableData()
+            guard let out = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil)
+            else { throw NSError(domain: "tuiview-agent", code: 2) }
+            CGImageDestinationAddImage(out, image, nil)
+            guard CGImageDestinationFinalize(out) else { throw NSError(domain: "tuiview-agent", code: 3) }
+            viewer.send(kind: 5, png as Data)
+            log("sent a \(w)x\(h) picture, \(png.length) bytes")
+        } catch {
+            log("picture failed: \(error)")
+            viewer.send(kind: 5, Data())
         }
     }
 
@@ -418,11 +467,63 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             if now != self.size {
                 log("the display is now \(now.0)x\(now.1)")
                 self.size = now
-                Task { await self.restart() }
+                if self.video { Task { await self.restart() } }
             }
         }
         timer.resume()
     }
+}
+
+// MARK: - Test scenes
+
+/// Draws a test scene as fast as the display refreshes.
+final class SceneView: NSView {
+    let name: String
+    let started = Date()
+    init(name: String, frame: NSRect) {
+        self.name = name
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirty: NSRect) {
+        let t = Date().timeIntervalSince(started)
+        NSColor(calibratedRed: 0.125, green: 0.13, blue: 0.14, alpha: 1).setFill()
+        bounds.fill()
+        if name == "square" {
+            let side: CGFloat = 120
+            let x = (bounds.width - side) * (0.5 + 0.5 * sin(t * 2))
+            let y = (bounds.height - side) * (0.5 + 0.5 * cos(t * 1.3))
+            NSColor(hue: (t * 0.25).truncatingRemainder(dividingBy: 1), saturation: 0.8, brightness: 0.85, alpha: 1).setFill()
+            NSRect(x: x, y: y, width: side, height: side).fill()
+        } else {
+            var y: CGFloat = 0
+            while y < bounds.height {
+                let hue = ((Double(y) + t * 240) / 360).truncatingRemainder(dividingBy: 1)
+                let light = 0.55 + 0.2 * sin(Double(y) / 30 + t * 6)
+                NSColor(hue: hue, saturation: 0.7, brightness: light, alpha: 1).setFill()
+                NSRect(x: 0, y: y, width: bounds.width, height: 8).fill()
+                y += 8
+            }
+        }
+    }
+}
+
+/// Cover the main display with a scene for `seconds`, then quit.
+func showScene(_ name: String, seconds: Double) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+    let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.level = .floating
+    window.isOpaque = true
+    let view = SceneView(name: name, frame: frame)
+    window.contentView = view
+    window.orderFrontRegardless()
+    Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { _ in view.needsDisplay = true }
+    Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in exit(0) }
+    app.run()
+    exit(0)
 }
 
 // MARK: - Main
@@ -441,8 +542,12 @@ if args.contains("--request-permissions") {
     }
     exit(0)
 }
+if let at = args.firstIndex(of: "--scene"), at + 1 < args.count {
+    let seconds = args.firstIndex(of: "--seconds").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 20
+    showScene(args[at + 1], seconds: max(1, min(seconds, 600)))
+}
 guard let at = args.firstIndex(of: "--serve"), at + 1 < args.count else {
-    print("usage: tuiview-agent --serve SOCKET | --status | --request-permissions")
+    print("usage: tuiview-agent --serve SOCKET | --scene stripes|square [--seconds N] | --status | --request-permissions")
     exit(2)
 }
 guard screenRecordingGranted() else {
@@ -450,6 +555,8 @@ guard screenRecordingGranted() else {
     exit(1)
 }
 
+/// Set by the first CONFIG; until then the video waits.
+var configured = false
 let viewer = acceptViewer(path: args[at + 1])
 let capture = Capture(viewer: viewer)
 // The viewer may say how fast and how much; until it does, the defaults.
@@ -460,20 +567,30 @@ Thread.detachNewThread {
         if header[4] == 1, body.count >= 6 {
             let fps = Int(UInt16(body[0]) << 8 | UInt16(body[1]))
             let bits = body[2..<6].reduce(0) { $0 << 8 | Int($1) }
-            let cursor = body.count >= 7 ? body[6] & 1 != 0 : true
+            let flags = body.count >= 7 ? body[6] : 1
             DispatchQueue.main.async {
-                capture.cursor = cursor
+                configured = true
+                capture.cursor = flags & 1 != 0
+                capture.video = flags & 2 == 0
                 capture.fps = max(1, min(fps, 120))
                 capture.bitrate = max(100_000, min(bits, 100_000_000))
                 Task { await capture.restart() }
             }
+        } else if header[4] == 2 {
+            let pointer = (body.first ?? 0) & 1 != 0
+            Task { await capture.snapshot(pointer: pointer) }
+        } else if header[4] == 3, body.count >= 8 {
+            var pong = Data(body.prefix(8))
+            pong.append(contentsOf: withUnsafeBytes(of: microsNow().bigEndian) { Array($0) })
+            viewer.send(kind: 6, pong)
         }
     }
     log("the viewer went away")
     exit(0)
 }
-DispatchQueue.main.async {
-    Task { await capture.restart() }
-    capture.watch()
+DispatchQueue.main.async { capture.watch() }
+// A viewer that says nothing gets the defaults.
+DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+    if !configured { Task { await capture.restart() } }
 }
 dispatchMain()

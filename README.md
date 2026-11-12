@@ -148,6 +148,23 @@ Screen Recording (and Accessibility, for later). Run it with `open`, never direc
 SSH: macOS would then ask on behalf of SSH, and a permission granted to SSH reaches
 every SSH session.
 
+**Screenshots, benchmarks and diagnosis.** These use the agent on its own: no terminal
+and no Screen Sharing, so they leave the Mac's lock and anyone viewing it alone.
+
+```
+tuiview --agent mini --screenshot shot.png        # lossless PNG of the whole screen
+tuiview --agent mini --bench 10 --scene stripes   # measure the picture path for 10 s
+tuiview mini --agent mini --stats frames.jsonl    # a session, recording every frame
+```
+
+`--screenshot` saves the screen at full resolution, whatever the pane shows, readable
+only by you. `--bench` prints the frame rate, bitrate, encode and decode times, the time
+from capture on the Mac to a decoded picture here (corrected for the two clocks, which
+it measures), and which rectangles macOS said changed. `--scene stripes` or `square`
+covers the Mac's screen with a test animation while it measures, which anyone watching
+that screen will see. `--stats FILE` writes one JSON line per event along the way; the
+fields are described in `src/stats.rs`.
+
 ### Machines
 
 With no machine named, tuiview asks Tailscale for the tailnet's machines, keeps the

@@ -2,6 +2,7 @@
 //! one remote pixel per terminal pixel.
 
 mod app;
+mod bench;
 mod cli;
 mod device;
 mod hosts;
@@ -34,6 +35,31 @@ fn main() -> std::process::ExitCode {
             path.display()
         );
         return std::process::ExitCode::FAILURE;
+    }
+    // The agent on its own: no terminal to take over and no Screen Sharing.
+    if let Some(host) = &args.agent {
+        let done = match (args.bench, &args.screenshot) {
+            (Some(seconds), shot) => Some(bench::run(
+                host,
+                seconds,
+                args.scene,
+                shot.as_deref(),
+                args.screenshot_pointer,
+            )),
+            (None, Some(path)) => Some(bench::screenshot(host, path, args.screenshot_pointer)),
+            (None, None) => None,
+        };
+        match done {
+            Some(Ok(report)) => {
+                println!("{}", report.trim_end());
+                return std::process::ExitCode::SUCCESS;
+            }
+            Some(Err(err)) => {
+                let _ = writeln!(std::io::stderr(), "tuiview: {err:#}");
+                return std::process::ExitCode::FAILURE;
+            }
+            None => {}
+        }
     }
 
     match run(&args) {
