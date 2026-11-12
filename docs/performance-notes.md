@@ -8,13 +8,13 @@ Apple's protocol or tuiview's own code, and how to check it before working on it
 per frame, the round trip, and the server's delivery time. Use it before and after any
 change.
 
-## Measured (2026-11-12, MacBook to mini on macOS 15.6)
+## Measured (2026-11-12, a MacBook to a Mac mini on macOS 15.6, same home network)
 
-- **The network is not the bottleneck.** `tailscale ping` reaches mini directly over the
+- **The network is not the bottleneck.** `tailscale ping` reaches the Mac mini directly over the
   home network (`via <LAN address>:41641`) in about 5 ms, and plain ping on the LAN says
   the same.
-- **A frame costs 46-61 ms**, from tuiview's request to the end of mini's update, as the
-  status line showed. With 5 ms of network, most of it is mini encoding and sending the
+- **A frame costs 46-61 ms**, from tuiview's request to the end of the Mac's update, as the
+  status line showed. With 5 ms of network, most of it is the Mac encoding and sending the
   update, and tuiview decoding it.
 
 ## Apple's protocol
@@ -45,8 +45,8 @@ change.
    frame time in Rex against Ghostty on the same session.
 5. **Rex's own image path (terminal).** Image data goes from the Rex server to the Rex
    app. Its cost is unknown. **Check:** same session, same pane size, Rex against Ghostty.
-6. **Display size (both).** A pane-sized virtual display is fewer pixels than mini's
-   1920x1080, so less to encode and send. A Retina (HiDPI) display would be four times the
+6. **Display size (both).** A pane-sized virtual display is fewer pixels than the Mac's
+   own 1920x1080, so less to encode and send. A Retina (HiDPI) display would be four times the
    pixels: sharper, slower.
 7. **Decode and compose on one thread (implementation).** zlib inflation, colour packing
    and tile composition run on the reader and render paths. **Check:** a profile during a

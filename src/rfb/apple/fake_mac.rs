@@ -7,7 +7,7 @@
 //! and its record layer is a second implementation of the AES-CBC framing. A
 //! client that agrees with it has had every formula checked from the other side.
 //! What a real Mac does that this cannot show is settled by the live run against
-//! mini.
+//! a Mac mini on macOS 15.6.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -409,7 +409,7 @@ fn is_request(body: &[u8], incremental: u8) -> bool {
 async fn serve(mut s: DuplexStream, password: &'static str, seen: Arc<Mutex<Seen>>) {
     s.write_all(b"RFB 003.889\n").await.unwrap();
     seen.lock().unwrap().client_banner = read_n(&mut s, 12).await;
-    // mini's offer.
+    // What a Mac mini on macOS 15.6 offers.
     s.write_all(&[4, 30, 33, 36, 35]).await.unwrap();
     let first = read_n(&mut s, 1 + 14).await;
     assert_eq!(first[0], 33, "type 33 chosen");

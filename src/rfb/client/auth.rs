@@ -286,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_macs_offer_reads_as_apples_four_types() {
-        // What mini (macOS 15.6) offered on November 11, 2026.
+        // What a Mac mini on macOS 15.6 offered on November 11, 2026.
         let bytes = [4u8, 30, 33, 36, 35];
 
         let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB38).await;

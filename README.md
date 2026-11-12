@@ -72,10 +72,10 @@ unencrypted. Neither is the classic VNC password, which macOS only offers when
 In the default `--scale native`, tuiview asks the Mac for a virtual display exactly
 the size of the pane, so one Mac pixel is one pane pixel, and asks again when the pane
 is resized, once the pane has held its size for 0.6 s: a Mac rebuilds the display for
-every request, and mini hung up after about 25 of them in 7 seconds. macOS 15.6
+every request, and a Mac mini hung up after about 25 of them in 7 seconds. macOS 15.6
 replaces its main display with the virtual one: windows move onto it, and every viewer
-sees that size. After the last viewer leaves it can keep that size for a while (on
-mini, from about a minute to eight minutes) before going back to its own, so on the
+sees that size. After the last viewer leaves it can keep that size for a while (on a
+Mac mini, from about a minute to eight minutes) before going back to its own, so on the
 way out tuiview puts the display back to the size it found, or to `--mac-home-size WxH`
 if given. A tuiview that is killed rather than quit cannot do that. `--scale fit`
 leaves the Mac's display alone and scales it into the pane instead.
