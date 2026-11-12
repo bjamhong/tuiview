@@ -89,6 +89,12 @@ pub struct Args {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(0..=240), value_name = "FPS")]
     pub phone_fps: u32,
 
+    /// Take the picture from tuiview-agent, started on this SSH destination, while the
+    /// Mac is unlocked: hardware video at up to 60 fps. Screen Sharing still carries
+    /// the keyboard, the pointer and the display's size, and the lock screen.
+    #[arg(long, value_name = "SSH_HOST")]
+    pub agent: Option<String>,
+
     /// Zoom while the pane is shown on a phone or tablet, kept apart from --zoom. At a
     /// whole 200% or 300% the terminal does the enlarging, so it sends a quarter or a
     /// ninth of the pixels.

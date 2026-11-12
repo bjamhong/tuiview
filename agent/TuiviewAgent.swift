@@ -1,0 +1,418 @@
+// tuiview-agent: runs on the Mac being viewed, in its login session.
+//
+// It captures the main display with ScreenCaptureKit, only when something on it
+// changes, compresses each frame with the hardware H.264 encoder, and sends it to one
+// viewer over a Unix socket in a private directory. It opens no network port: a viewer
+// reaches the socket through SSH. It stops when the viewer goes.
+//
+//   tuiview-agent --request-permissions    ask for Screen Recording and Accessibility
+//   tuiview-agent --status                 report them
+//   tuiview-agent --serve SOCKET           serve one viewer on SOCKET
+//
+// Started with `open` on its app bundle, so that macOS knows it as itself: a copy run
+// from an SSH session would be checked as SSH.
+//
+// Messages are framed as a big-endian u32 length (of what follows), a u8 kind and the
+// body. Agent to viewer:
+//   1 FORMAT  u32 width, u32 height       a new stream; the next video is a keyframe
+//   2 VIDEO   u8 flags (1 keyframe), u64 capture time in microseconds, Annex B H.264
+//   3 STATE   u8: 0 capturing, 1 the screen is locked and cannot be captured
+// Viewer to agent:
+//   1 CONFIG  u16 frames per second, u32 bits per second, u8 flags (1: draw the
+//             pointer into the picture; a viewer drawing its own leaves it clear)
+
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+let version = "0.2.0"
+
+// MARK: - Permissions
+
+func screenRecordingGranted() -> Bool { CGPreflightScreenCaptureAccess() }
+func accessibilityGranted() -> Bool { AXIsProcessTrusted() }
+
+func statusLine() -> String {
+    "screen recording: \(screenRecordingGranted() ? "granted" : "not granted"), "
+        + "accessibility: \(accessibilityGranted() ? "granted" : "not granted")"
+}
+
+func log(_ text: String) {
+    FileHandle.standardError.write("tuiview-agent: \(text)\n".data(using: .utf8)!)
+}
+
+// MARK: - The socket
+
+/// One viewer on a Unix socket. Writes from any thread go out in order.
+final class Viewer {
+    let fd: Int32
+    private let queue = DispatchQueue(label: "dev.tuiview.agent.write")
+    private(set) var closed = false
+
+    init(fd: Int32) { self.fd = fd }
+
+    func send(kind: UInt8, _ body: Data) {
+        queue.async {
+            if self.closed { return }
+            var frame = Data(capacity: 5 + body.count)
+            frame.append(contentsOf: withUnsafeBytes(of: UInt32(1 + body.count).bigEndian) { Array($0) })
+            frame.append(kind)
+            frame.append(body)
+            let ok = frame.withUnsafeBytes { raw -> Bool in
+                var off = 0
+                while off < raw.count {
+                    let n = write(self.fd, raw.baseAddress! + off, raw.count - off)
+                    if n <= 0 { return false }
+                    off += n
+                }
+                return true
+            }
+            if !ok {
+                self.closed = true
+                log("the viewer went away")
+                exit(0)
+            }
+        }
+    }
+
+    /// Read exactly `count` bytes, or nil at the end.
+    func read(_ count: Int) -> Data? {
+        var data = Data(count: count)
+        var off = 0
+        while off < count {
+            let n = data.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + off, count - off) }
+            if n <= 0 { return nil }
+            off += n
+        }
+        return data
+    }
+}
+
+/// Listen on `path` in a directory only this user can enter, and take one viewer: the
+/// first to connect as this same user, within 30 seconds.
+func acceptViewer(path: String) -> Viewer {
+    let dir = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(
+        atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    chmod(dir, 0o700)
+    unlink(path)
+
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    precondition(fd >= 0, "socket failed")
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    precondition(bytes.count < MemoryLayout.size(ofValue: addr.sun_path), "socket path too long")
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        raw.copyBytes(from: bytes)
+        raw[bytes.count] = 0
+    }
+    let size = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bound = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
+    }
+    precondition(bound == 0, "bind failed: \(errno)")
+    chmod(path, 0o600)
+    precondition(listen(fd, 1) == 0, "listen failed")
+
+    // Give up if nobody comes.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
+        if !accepted { log("no viewer within 30 s"); unlink(path); exit(1) }
+    }
+    while true {
+        let client = accept(fd, nil, nil)
+        if client < 0 { continue }
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        if getpeereid(client, &uid, &gid) != 0 || uid != getuid() {
+            log("refused a connection from uid \(uid)")
+            close(client)
+            continue
+        }
+        var on: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        accepted = true
+        close(fd)
+        unlink(path)
+        return Viewer(fd: client)
+    }
+}
+
+var accepted = false
+
+// MARK: - Encoding
+
+final class Encoder {
+    let width: Int32
+    let height: Int32
+    private var session: VTCompressionSession?
+    private let viewer: Viewer
+    private var forceKeyframe = true
+
+    init?(width: Int32, height: Int32, fps: Int, bitrate: Int, viewer: Viewer) {
+        self.width = width
+        self.height = height
+        self.viewer = viewer
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+        ]
+        var made: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
+            encoderSpecification: spec as CFDictionary, imageBufferAttributes: nil,
+            compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &made)
+        guard status == noErr, let session = made else {
+            log("encoder: VTCompressionSessionCreate failed \(status)")
+            return nil
+        }
+        self.session = session
+        let set = { (key: CFString, value: Any) in
+            let s = VTSessionSetProperty(session, key: key, value: value as CFTypeRef)
+            if s != noErr { log("encoder: \(key) not set (\(s))") }
+        }
+        set(kVTCompressionPropertyKey_RealTime, true)
+        set(kVTCompressionPropertyKey_AllowFrameReordering, false)
+        set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+        set(kVTCompressionPropertyKey_AverageBitRate, bitrate)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, fps)
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, fps * 60)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    deinit {
+        if let session { VTCompressionSessionInvalidate(session) }
+    }
+
+    func encode(_ pixels: CVPixelBuffer, at time: CMTime, captured: UInt64) {
+        guard let session else { return }
+        var props: CFDictionary?
+        if forceKeyframe {
+            props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            forceKeyframe = false
+        }
+        VTCompressionSessionEncodeFrame(
+            session, imageBuffer: pixels, presentationTimeStamp: time, duration: .invalid,
+            frameProperties: props, infoFlagsOut: nil
+        ) { [weak self] status, _, sample in
+            guard status == noErr, let sample, let self else { return }
+            self.emit(sample, captured: captured)
+        }
+    }
+
+    /// Send one encoded frame as Annex B, with the parameter sets ahead of a keyframe.
+    private func emit(_ sample: CMSampleBuffer, captured: UInt64) {
+        var keyframe = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            as? [[CFString: Any]], let first = attachments.first,
+            let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool, notSync
+        {
+            keyframe = false
+        }
+        let startCode: [UInt8] = [0, 0, 0, 1]
+        var out = Data()
+        out.append(keyframe ? 1 : 0)
+        out.append(contentsOf: withUnsafeBytes(of: captured.bigEndian) { Array($0) })
+        if keyframe, let format = CMSampleBufferGetFormatDescription(sample) {
+            var count = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+            for i in 0..<count {
+                var pointer: UnsafePointer<UInt8>?
+                var size = 0
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format, parameterSetIndex: i, parameterSetPointerOut: &pointer,
+                    parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                if let pointer {
+                    out.append(contentsOf: startCode)
+                    out.append(pointer, count: size)
+                }
+            }
+        }
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+        var length = 0
+        var pointer: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(
+            block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
+            dataPointerOut: &pointer) == noErr, let pointer
+        else { return }
+        // AVCC: each NAL unit after a four-byte big-endian length.
+        let raw = UnsafeRawPointer(pointer)
+        var off = 0
+        while off + 4 <= length {
+            let nal = Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: off, as: UInt32.self)))
+            off += 4
+            if nal <= 0 || off + nal > length { break }
+            out.append(contentsOf: startCode)
+            out.append(raw.assumingMemoryBound(to: UInt8.self) + off, count: nal)
+            off += nal
+        }
+        viewer.send(kind: 2, out)
+    }
+}
+
+// MARK: - Capture
+
+func microsNow() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1_000_000) }
+
+/// The main display's size in pixels.
+func mainDisplayPixels() -> (Int, Int) {
+    let id = CGMainDisplayID()
+    if let mode = CGDisplayCopyDisplayMode(id) { return (mode.pixelWidth, mode.pixelHeight) }
+    return (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id))
+}
+
+func screenLocked() -> Bool {
+    guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    return (info["CGSSessionScreenIsLocked"] as? Bool) ?? false
+}
+
+final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+    let viewer: Viewer
+    var fps = 30
+    var bitrate = 8_000_000
+    var cursor = true
+    private var stream: SCStream?
+    private var encoder: Encoder?
+    private var size = (0, 0)
+    private var locked = false
+    private var watcher: DispatchSourceTimer?
+    private let frames = DispatchQueue(label: "dev.tuiview.agent.frames")
+
+    init(viewer: Viewer) { self.viewer = viewer }
+
+    /// Capture the main display at its current size, replacing any capture already
+    /// running: a viewer resizing the display through Screen Sharing ends here.
+    func restart() async {
+        if let stream { try? await stream.stopCapture() }
+        stream = nil
+        encoder = nil
+        let (w, h) = mainDisplayPixels()
+        size = (w, h)
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first
+            else { log("no display to capture"); return }
+            let config = SCStreamConfiguration()
+            config.width = w
+            config.height = h
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            config.showsCursor = cursor
+            config.queueDepth = 4
+            config.colorSpaceName = CGColorSpace.sRGB
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let stream = SCStream(filter: filter, configuration: config, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: frames)
+            encoder = Encoder(width: Int32(w), height: Int32(h), fps: fps, bitrate: bitrate, viewer: viewer)
+            var body = Data()
+            body.append(contentsOf: withUnsafeBytes(of: UInt32(w).bigEndian) { Array($0) })
+            body.append(contentsOf: withUnsafeBytes(of: UInt32(h).bigEndian) { Array($0) })
+            viewer.send(kind: 1, body)
+            try await stream.startCapture()
+            self.stream = stream
+            log("capturing \(w)x\(h) at up to \(fps) fps, \(bitrate / 1000) kbit/s")
+        } catch {
+            log("capture failed: \(error)")
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid,
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]], let info = attachments.first,
+            let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+            let pixels = CMSampleBufferGetImageBuffer(sample)
+        else { return }
+        encoder?.encode(pixels, at: CMSampleBufferGetPresentationTimeStamp(sample), captured: microsNow())
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        log("capture stopped: \(error)")
+    }
+
+    /// Every half second: has the display changed size, or the screen locked?
+    ///
+    /// A dispatch timer, not a `Timer`: the main thread is parked in `dispatchMain`,
+    /// which serves the main queue but runs no run loop, so a `Timer` never fires.
+    func watch() {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        watcher = timer
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler {
+            let nowLocked = screenLocked()
+            if nowLocked != self.locked {
+                self.locked = nowLocked
+                self.viewer.send(kind: 3, Data([nowLocked ? 1 : 0]))
+                log(nowLocked ? "the screen locked" : "the screen unlocked")
+            }
+            let now = mainDisplayPixels()
+            if now != self.size {
+                log("the display is now \(now.0)x\(now.1)")
+                self.size = now
+                Task { await self.restart() }
+            }
+        }
+        timer.resume()
+    }
+}
+
+// MARK: - Main
+
+let args = CommandLine.arguments
+if args.contains("--status") {
+    print("tuiview-agent \(version): \(statusLine())")
+    exit(0)
+}
+if args.contains("--request-permissions") {
+    print("tuiview-agent \(version): \(statusLine())")
+    if !screenRecordingGranted() { CGRequestScreenCaptureAccess() }
+    if !accessibilityGranted() {
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+    }
+    exit(0)
+}
+guard let at = args.firstIndex(of: "--serve"), at + 1 < args.count else {
+    print("usage: tuiview-agent --serve SOCKET | --status | --request-permissions")
+    exit(2)
+}
+guard screenRecordingGranted() else {
+    log("Screen Recording is not granted; run with --request-permissions")
+    exit(1)
+}
+
+let viewer = acceptViewer(path: args[at + 1])
+let capture = Capture(viewer: viewer)
+// The viewer may say how fast and how much; until it does, the defaults.
+Thread.detachNewThread {
+    while let header = viewer.read(5) {
+        let length = Int(header.prefix(4).withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) })
+        guard length >= 1, length < 1 << 20, let body = viewer.read(length - 1) else { break }
+        if header[4] == 1, body.count >= 6 {
+            let fps = Int(UInt16(body[0]) << 8 | UInt16(body[1]))
+            let bits = body[2..<6].reduce(0) { $0 << 8 | Int($1) }
+            let cursor = body.count >= 7 ? body[6] & 1 != 0 : true
+            DispatchQueue.main.async {
+                capture.cursor = cursor
+                capture.fps = max(1, min(fps, 120))
+                capture.bitrate = max(100_000, min(bits, 100_000_000))
+                Task { await capture.restart() }
+            }
+        }
+    }
+    log("the viewer went away")
+    exit(0)
+}
+DispatchQueue.main.async {
+    Task { await capture.restart() }
+    capture.watch()
+}
+dispatchMain()

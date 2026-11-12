@@ -78,6 +78,8 @@ pub struct Vnc {
     label: Option<String>,
     /// The display size the last connection found the server at.
     found_size: std::sync::Mutex<Option<(u16, u16)>>,
+    /// An SSH destination where tuiview-agent can be started, for the fast path.
+    agent_host: Option<String>,
 }
 
 impl Vnc {
@@ -95,12 +97,20 @@ impl Vnc {
             pin_is_new: false,
             hosts: None,
             label: None,
+            agent_host: None,
             found_size: std::sync::Mutex::new(None),
         }
     }
 
     /// Remember the account and the Mac's own display size in `hosts` after a
     /// successful login, under `label` if given.
+    /// Take the picture from tuiview-agent on `host` (an SSH destination) whenever it
+    /// can, keeping Screen Sharing for everything else and for when it cannot.
+    pub fn with_agent(mut self, host: Option<String>) -> Self {
+        self.agent_host = host;
+        self
+    }
+
     pub fn remembering(
         mut self,
         hosts: Option<crate::hosts::Hosts>,
@@ -208,7 +218,13 @@ impl Connect for Vnc {
                 if let Ok(mut found) = self.found_size.lock() {
                     *found = Some(size);
                 }
-                Ok(VncBackend::new(client, size, self.opts, apple))
+                Ok(VncBackend::new(
+                    client,
+                    size,
+                    self.opts,
+                    apple,
+                    self.agent_host.as_deref(),
+                ))
             }
             Err(VncError::NoPassword) => Err(ConnectError::NeedsPassword),
             Err(VncError::HostKeyUnknown { fingerprint, bits }) => {
@@ -358,7 +374,34 @@ pub struct VncBackend {
     state: Mutex<State>,
     /// macOS Screen Sharing, where a resize is a virtual display rebuilt.
     apple: bool,
+    /// tuiview-agent's picture, when there is an agent to take it from.
+    agent: Option<AgentLink>,
 }
+
+/// The agent's stream and what it has decided about the picture.
+struct AgentLink {
+    host: String,
+    stream: Mutex<Option<super::agent::AgentStream>>,
+    /// Kept to hand a restarted stream.
+    tx: tokio::sync::mpsc::Sender<super::agent::AgentEvent>,
+    events: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<super::agent::AgentEvent>>,
+    /// Since when the agent's pictures have been the wrong size, if they are.
+    mismatched_since: Mutex<Option<std::time::Instant>>,
+    /// Pictures are coming from the agent: Screen Sharing is asked for updates only
+    /// often enough to keep the pointer's shape current.
+    active: std::sync::atomic::AtomicBool,
+    /// When Screen Sharing was last asked for an update while the agent was active.
+    asked_at: Mutex<std::time::Instant>,
+    /// Updates to hand over before reading anything else: a picture's end.
+    pending: Mutex<VecDeque<Update>>,
+}
+
+/// How often Screen Sharing is still asked while the agent supplies the picture: its
+/// answers carry the pointer's shape, which the agent leaves out.
+const AGENT_SIDE_REFRESH: Duration = Duration::from_secs(1);
+
+/// How long the agent's pictures may be the wrong size before it is started again.
+const AGENT_RESTART_AFTER: Duration = Duration::from_millis(1500);
 
 /// How long a Mac's pane has to hold its size before a new display is asked for.
 /// About the time a Mac takes to rebuild its display (0.3 s on a Mac mini): long
@@ -369,10 +412,42 @@ const APPLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
 const APPLE_RESIZE_GAP: Duration = Duration::from_secs(1);
 
 impl VncBackend {
-    fn new(client: VncClient, size: (u16, u16), opts: Options, apple: bool) -> Self {
+    fn new(
+        client: VncClient,
+        size: (u16, u16),
+        opts: Options,
+        apple: bool,
+        agent_host: Option<&str>,
+    ) -> Self {
+        let agent = match agent_host {
+            Some(host) if apple => {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                match super::agent::AgentStream::start(host, 60, 8_000_000, tx.clone()) {
+                    Ok(stream) => {
+                        tracing::info!("starting tuiview-agent on {host}");
+                        Some(AgentLink {
+                            host: host.to_string(),
+                            stream: Mutex::new(Some(stream)),
+                            tx,
+                            events: tokio::sync::Mutex::new(rx),
+                            mismatched_since: Mutex::new(None),
+                            active: std::sync::atomic::AtomicBool::new(false),
+                            asked_at: Mutex::new(std::time::Instant::now()),
+                            pending: Mutex::new(VecDeque::new()),
+                        })
+                    }
+                    Err(err) => {
+                        tracing::warn!("tuiview-agent could not be started on {host}: {err:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Self {
             client,
             apple,
+            agent,
             state: Mutex::new(State {
                 size,
                 clipboard_wanted: opts.clipboard,
@@ -606,20 +681,146 @@ impl State {
     }
 }
 
+impl VncBackend {
+    /// Turn one of the agent's events into an update, if it is one.
+    fn agent_update(&self, link: &AgentLink, event: super::agent::AgentEvent) -> Option<Update> {
+        use super::agent::AgentEvent;
+        use std::sync::atomic::Ordering;
+        match event {
+            AgentEvent::Frame(frame) => {
+                let size = self.state.lock().unwrap().size;
+                // A picture of another size is from before or after a resize this
+                // session has not caught up with, and Screen Sharing's is on screen.
+                if (frame.width, frame.height) != (u32::from(size.0), u32::from(size.1)) {
+                    // An agent that has not noticed the display change is started
+                    // again, and takes the display as it is now.
+                    let since = *link
+                        .mismatched_since
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= AGENT_RESTART_AFTER {
+                        *link.mismatched_since.lock().unwrap() = None;
+                        tracing::info!("restarting tuiview-agent for the new display size");
+                        let mut stream = link.stream.lock().unwrap();
+                        *stream = None;
+                        match super::agent::AgentStream::start(
+                            &link.host,
+                            60,
+                            8_000_000,
+                            link.tx.clone(),
+                        ) {
+                            Ok(fresh) => *stream = Some(fresh),
+                            Err(err) => tracing::warn!("tuiview-agent did not restart: {err:#}"),
+                        }
+                    }
+                    // Until the agent catches up, Screen Sharing has the picture.
+                    if link.active.swap(false, Ordering::Relaxed) {
+                        tracing::info!(
+                            "tuiview-agent sends {}x{} for a {}x{} display; Screen Sharing \
+                             shows it meanwhile",
+                            frame.width,
+                            frame.height,
+                            size.0,
+                            size.1
+                        );
+                    }
+                    return None;
+                }
+                *link.mismatched_since.lock().unwrap() = None;
+                if !link.active.swap(true, Ordering::Relaxed) {
+                    tracing::info!("pictures now come from tuiview-agent");
+                }
+                link.pending.lock().unwrap().push_back(Update::FrameEnd);
+                Some(Update::Bgra(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: size.0,
+                        height: size.1,
+                    },
+                    frame.bgra,
+                ))
+            }
+            AgentEvent::Format(w, h) => {
+                tracing::info!("tuiview-agent is capturing {w}x{h}");
+                None
+            }
+            AgentEvent::Locked(locked) => {
+                tracing::info!(
+                    "the Mac's screen {}",
+                    if locked {
+                        "locked; Screen Sharing shows it"
+                    } else {
+                        "unlocked"
+                    }
+                );
+                if locked {
+                    link.active.store(false, Ordering::Relaxed);
+                    // The lock screen, from Screen Sharing, at once.
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .outbox
+                        .push_back(X11Event::FullRefresh);
+                }
+                None
+            }
+            AgentEvent::Gone(why) => {
+                tracing::warn!("tuiview-agent stopped ({why}); Screen Sharing carries on");
+                link.active.store(false, Ordering::Relaxed);
+                self.state
+                    .lock()
+                    .unwrap()
+                    .outbox
+                    .push_back(X11Event::FullRefresh);
+                None
+            }
+        }
+    }
+}
+
 impl super::Backend for VncBackend {
     async fn recv(&self) -> Result<Update> {
         loop {
+            if let Some(link) = &self.agent
+                && let Some(update) = link.pending.lock().unwrap().pop_front()
+            {
+                return Ok(update);
+            }
             // Before reading, so that a cancellation costs at most a repeated flush.
             self.flush().await?;
-            let event = self
-                .client
-                .recv_event()
-                .await
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
-            // No await between taking the event and returning it, or a keystroke
-            // winning the race in `select!` would drop a frame.
-            if let Some(update) = self.translate(event) {
-                return Ok(update);
+            let Some(link) = &self.agent else {
+                let event = self
+                    .client
+                    .recv_event()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                // No await between taking the event and returning it, or a keystroke
+                // winning the race in `select!` would drop a frame.
+                if let Some(update) = self.translate(event) {
+                    return Ok(update);
+                }
+                continue;
+            };
+            tokio::select! {
+                event = self.client.recv_event() => {
+                    let event = event.map_err(|err| anyhow::anyhow!("{err}"))?;
+                    if let Some(update) = self.translate(event) {
+                        return Ok(update);
+                    }
+                }
+                event = async { link.events.lock().await.recv().await } => {
+                    match event {
+                        Some(event) => {
+                            if let Some(update) = self.agent_update(link, event) {
+                                return Ok(update);
+                            }
+                        }
+                        // The thread is gone and said why; nothing more will come.
+                        None => std::future::pending::<()>().await,
+                    }
+                }
             }
         }
     }
@@ -627,6 +828,18 @@ impl super::Backend for VncBackend {
     async fn send(&self, input: Input) -> Result<()> {
         // Keep our own replies ahead of the session's traffic.
         self.flush().await?;
+        // The agent has the picture: Screen Sharing need only be asked now and then,
+        // for the pointer's shape.
+        if let Input::Refresh { .. } = input
+            && let Some(link) = &self.agent
+            && link.active.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut asked = link.asked_at.lock().unwrap();
+            if asked.elapsed() < AGENT_SIDE_REFRESH {
+                return Ok(());
+            }
+            *asked = std::time::Instant::now();
+        }
         let event = match input {
             Input::Refresh { incremental: true } => X11Event::Refresh,
             Input::Refresh { incremental: false } => X11Event::FullRefresh,

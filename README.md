@@ -114,6 +114,40 @@ Whatever the device, a tile goes to the terminal only if its pixels changed: a M
 often re-sends more of the screen than changed. The log gets a line every 30 s of
 frames, tiles and bytes sent, which is the way to see where a phone's data went.
 
+### A faster path: tuiview-agent (experimental)
+
+Apple's standard Screen Sharing compresses every changed pixel in software, one request
+at a time: about 30 frames a second for a moving browser page, and under 3 for a
+full-screen video. `tuiview-agent` is a small app for the Mac being viewed. It captures
+the screen with ScreenCaptureKit when it changes, compresses it with the hardware H.264
+encoder, and hands it to tuiview, which decodes it with VideoToolbox. On the same Mac
+mini that is 55-57 frames a second for the browser page at about 0.5 Mbit/s, and the
+video's own 30 for the full-screen one.
+
+```
+tuiview mini --agent mini     # the second name is an SSH destination for the same Mac
+```
+
+Screen Sharing stays connected beside it, for the keyboard, the pointer, the clipboard
+and the display's size, and takes the picture back whenever the agent's does not fit or
+the agent stops.
+
+**What it can reach.** The agent opens no network port. tuiview runs it with `ssh`,
+which starts it with `open` in the Mac's login session and joins its Unix socket with
+`nc -U`. The socket sits in the user's private temporary directory, mode 0600, and the
+agent takes one viewer running as the same user and exits when that viewer goes. SSH
+does the authentication and the encryption.
+
+**Setting it up.** On the Mac that views: create a code-signing identity named
+`tuiview agent signing` in the login keychain (a self-signed certificate is enough) and
+run `agent/build.sh`. macOS grants Screen Recording to a signature, so signing every
+build with the same key keeps the grant across updates. Copy
+`target/agent/tuiview-agent.app` to `~/Applications` on the Mac being viewed, then run
+`open ~/Applications/tuiview-agent.app --args --request-permissions` there and allow
+Screen Recording (and Accessibility, for later). Run it with `open`, never directly over
+SSH: macOS would then ask on behalf of SSH, and a permission granted to SSH reaches
+every SSH session.
+
 ### Machines
 
 With no machine named, tuiview asks Tailscale for the tailnet's machines, keeps the

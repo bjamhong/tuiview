@@ -42,6 +42,14 @@ change.
   (a 552x984 Mac display for a 1127x1980-pixel pane) brought the same page to about
   0.36 MB/s.
 
+- **tuiview-agent (2026-11-12, same Mac mini).** ScreenCaptureKit plus the hardware H.264
+  encoder, over SSH: 55-57 frames a second for the full-window browser animation at
+  about 0.5 Mbit/s, where Screen Sharing's Zlib gave 30-36 at about 6 Mbit/s. The lock
+  screen's full-screen moving wallpaper: 31 frames a second through tuiview (the
+  video's own rate) against 2.8 from Screen Sharing. tuiview used about 6% CPU, Rex's
+  app 44% and its server 19%; the agent was not among the Mac mini's five busiest
+  processes.
+
 ## Apple's protocol
 
 1. **Pulled, not pushed (protocol).** A Mac keeps one update request at a time, and

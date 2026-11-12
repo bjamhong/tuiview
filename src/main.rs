@@ -119,7 +119,8 @@ fn run(args: &Args) -> Result<()> {
         },
     )
     .with_account(user, known_hosts, !args.no_keychain)?
-    .remembering(target.hosts, target.tailnet.then(|| target.label.clone()));
+    .remembering(target.hosts, target.tailnet.then(|| target.label.clone()))
+    .with_agent(args.agent.clone());
     runtime.block_on(session::run(args, &caps, &guard, &mut vnc))
 }
 

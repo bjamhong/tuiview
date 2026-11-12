@@ -23,6 +23,7 @@
 //! a scancode. A protocol that wants scancodes (RDP does) translates on its own
 //! side, the way FreeRDP and xrdp do.
 
+pub mod agent;
 pub mod vnc;
 
 use anyhow::Result;
