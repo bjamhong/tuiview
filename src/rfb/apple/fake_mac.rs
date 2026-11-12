@@ -588,6 +588,20 @@ async fn connect_with(
     Arc<Mutex<Seen>>,
     tokio::task::JoinHandle<()>,
 ) {
+    connect_home(password, pin, log, seen, None).await
+}
+
+async fn connect_home(
+    password: Option<&'static str>,
+    pin: Option<String>,
+    log: WriteLog,
+    seen: Seen,
+    home_size: Option<(u16, u16)>,
+) -> (
+    Result<VncClient, VncError>,
+    Arc<Mutex<Seen>>,
+    tokio::task::JoinHandle<()>,
+) {
     // Generating the key is CPU work; keep it off the runtime's threads.
     tokio::task::spawn_blocking(host_key).await.unwrap();
     let (client, server) = tokio::io::duplex(1 << 20);
@@ -601,7 +615,7 @@ async fn connect_with(
             .set_apple_account(AppleAccount {
                 username: USER.into(),
                 host_key_pin: pin,
-                home_size: None,
+                home_size,
             })
             .add_encoding(VncEncoding::Raw)
             .add_encoding(VncEncoding::CursorPseudo)
@@ -907,4 +921,28 @@ async fn a_size_of_our_own_becomes_a_virtual_display() {
         seen.finished,
         "the Mac's new size was followed by a full request"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_never_resized_the_mac_leaves_its_display_alone() {
+    // With a home size saved for the Mac, a session that only looked (fit scaling, or
+    // view-only) used to put the display back on the way out, under another viewer
+    // that was using it at the size it had.
+    let (result, _seen, mac) = connect_home(
+        Some(PASSWORD),
+        Some(host_key_fingerprint()),
+        WriteLog::default(),
+        Seen::default(),
+        Some((1920, 1080)),
+    )
+    .await;
+    let client = result.expect("connected");
+    let started = std::time::Instant::now();
+    client.close().await;
+    // A restore would have waited up to 2 s for the Mac to confirm it.
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "close tried to put the display back"
+    );
+    mac.abort();
 }

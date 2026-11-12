@@ -650,6 +650,22 @@ impl<B: Backend> Session<B> {
             return Ok(());
         }
         tracing::info!("remote framebuffer is now {}x{}", size.0, size.1);
+        // Someone else changed the size under a session that had its own: say so rather
+        // than take it back, which two viewers would do to each other for ever.
+        let note = note.or_else(|| {
+            (self.mode == ScaleMode::Native
+                && self.resize == Resize::Native
+                && self.native_due.is_none()
+                && size != self.target_size())
+            .then(|| {
+                format!(
+                    "the desktop was resized to {}x{} elsewhere; ctrl+{} r fits it to this pane again",
+                    size.0,
+                    size.1,
+                    self.input.prefix()
+                )
+            })
+        });
         self.remote = size;
         self.fb.resize(u32::from(size.0), u32::from(size.1));
         self.pan = (0, 0);

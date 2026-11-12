@@ -319,9 +319,9 @@ impl VncInner {
         apple_state.home = home_size
             .map(apple::display_size)
             .unwrap_or((width, height));
-        // A home size given outright is where the Mac is left whatever this session
-        // does, which is how a Mac left at some earlier pane's size gets its own back.
-        apple_state.resized = home_size.is_some();
+        // Only a session that resized the Mac puts it back: another viewer may be using
+        // the display at the size it has, and a session that only looked at it (fit
+        // scaling, say) has no business changing it under them.
         let state = Arc::new(std::sync::Mutex::new(apple_state));
         let mut apple_reader = AppleReader {
             rekey,
