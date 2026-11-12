@@ -83,7 +83,10 @@ where
                                 connector.encodings,
                                 connector.quality,
                                 connector.compression,
-                                Some(login.wrap_key),
+                                Some((
+                                    login.wrap_key,
+                                    connector.apple_account.as_ref().and_then(|a| a.home_size),
+                                )),
                             )
                             .await?,
                         ));
@@ -210,6 +213,10 @@ pub struct AppleAccount {
     pub username: String,
     /// The fingerprint pinned for this Mac's host key, if there is one.
     pub host_key_pin: Option<String>,
+    /// The display size to leave the Mac at when the session closes, if this
+    /// session gave it a virtual display. `None` puts back the size it had when the
+    /// session connected.
+    pub home_size: Option<(u16, u16)>,
 }
 
 /// Connection Builder to setup a vnc client

@@ -365,6 +365,8 @@ struct Seen {
     resize: bool,
     /// The size a SetDisplayConfiguration asked for, in pixels and points.
     display_request: Option<((u32, u32), (u32, u32))>,
+    /// The size the session put the display back to as it closed.
+    restored: Option<(u32, u32)>,
 }
 
 async fn read_n(s: &mut DuplexStream, n: usize) -> Vec<u8> {
@@ -552,6 +554,13 @@ async fn serve(mut s: DuplexStream, password: &'static str, seen: Arc<Mutex<Seen
         let size = fbu(&[(0, 0, pixels.0 as u16, pixels.1 as u16, -223, Vec::new())]);
         s.write_all(&tx.seal(&size)).await.unwrap();
         read_until(&mut s, &mut rx, &seen, |b| is_request(b, 0)).await;
+
+        // Closing puts the display back to the size the session found.
+        let m = read_until(&mut s, &mut rx, &seen, |b| b[0] == 0x1d).await;
+        let word = |o: usize| u32::from_be_bytes(m[o..o + 4].try_into().unwrap());
+        seen.lock().unwrap().restored = Some((word(168), word(172)));
+        let size = fbu(&[(0, 0, word(168) as u16, word(172) as u16, -223, Vec::new())]);
+        s.write_all(&tx.seal(&size)).await.unwrap();
     }
     seen.lock().unwrap().finished = true;
 }
@@ -592,6 +601,7 @@ async fn connect_with(
             .set_apple_account(AppleAccount {
                 username: USER.into(),
                 host_key_pin: pin,
+                home_size: None,
             })
             .add_encoding(VncEncoding::Raw)
             .add_encoding(VncEncoding::CursorPseudo)
@@ -672,6 +682,7 @@ async fn a_wrong_password_is_an_auth_failure() {
             .set_apple_account(AppleAccount {
                 username: USER.into(),
                 host_key_pin: Some(host_key_fingerprint()),
+                home_size: None,
             })
             .add_encoding(VncEncoding::Raw)
             .build()?
@@ -877,12 +888,21 @@ async fn a_size_of_our_own_becomes_a_virtual_display() {
     assert_eq!((reply.screen.width, reply.screen.height), (896, 496));
     assert_eq!(client.resolution().await, (896, 496));
 
+    // Closing puts the Mac back the way the session found it, and waits to hear so.
+    let started = std::time::Instant::now();
+    client.close().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the Mac's answer was seen"
+    );
+
     tokio::time::timeout(std::time::Duration::from_secs(20), mac)
         .await
         .expect("the fake Mac finished")
         .unwrap();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.display_request, Some(((896, 496), (896, 496))));
+    assert_eq!(seen.restored, Some((WIDTH as u32, HEIGHT as u32)));
     assert!(
         seen.finished,
         "the Mac's new size was followed by a full request"

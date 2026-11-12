@@ -101,6 +101,7 @@ fn run(args: &Args) -> Result<()> {
             local_cursor: !args.view_only,
             clipboard: !args.no_clipboard,
             push: !args.no_push,
+            mac_home_size: args.mac_home_size,
         },
     )
     .with_account(user, known_hosts, !args.no_keychain)?;

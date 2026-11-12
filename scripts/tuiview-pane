@@ -24,8 +24,10 @@ if [ -z "${REX_SESSION:-}" ] || [ -z "${REX_BLOCK:-}" ] || ! command -v rex >/de
     exec "$tuiview_bin" "$@"
 fi
 
+# The pane runs a shell that runs tuiview, so quitting tuiview leaves the pane open
+# at a prompt instead of closing it.
 exec rex split -s "$REX_SESSION" -b "$REX_BLOCK" \
     --split="${TUIVIEW_PANE_SPLIT:-right}" \
     --ratio "${TUIVIEW_PANE_RATIO:-50}" \
     --label "screen: $1" \
-    -- "$tuiview_bin" "$@"
+    -- sh -c '"$0" "$@"; exec "${SHELL:-/bin/zsh}" -l' "$tuiview_bin" "$@"

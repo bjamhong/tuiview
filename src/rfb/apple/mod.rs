@@ -241,6 +241,10 @@ pub struct AppleState {
     pub framebuffer: (u16, u16),
     /// A virtual display of this size was asked for and has not arrived.
     pub requested: Option<(u16, u16)>,
+    /// This session has asked for a virtual display at all.
+    pub resized: bool,
+    /// The size to leave the Mac's display at when the session closes.
+    pub home: (u16, u16),
     /// The pixels the updates since the last full request have covered, as one
     /// bounding box: a Mac may answer a full request over several updates.
     pub full_damage: Option<crate::remote::Rect>,
@@ -256,6 +260,8 @@ impl AppleState {
             logical: None,
             framebuffer,
             requested: None,
+            resized: false,
+            home: framebuffer,
             full_damage: None,
         }
     }

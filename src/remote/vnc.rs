@@ -43,6 +43,8 @@ pub struct Options {
     /// whether or not there is time to draw it. Turning it off puts the pace back in the
     /// client's hands, at a round trip per frame.
     pub push: bool,
+    /// The display size to leave a Mac at on the way out, if tuiview resized it.
+    pub mac_home_size: Option<(u16, u16)>,
 }
 
 /// Where the password in hand came from, which decides what a refusal means and
@@ -202,6 +204,7 @@ impl Vnc {
             .set_apple_account(AppleAccount {
                 username: self.user.clone().unwrap_or_default(),
                 host_key_pin: self.host_key_pin.clone(),
+                home_size: self.opts.mac_home_size,
             })
             // Order is preference order. Tight first: it is what every modern server
             // does best, and its JPEG rectangles are the cheapest way to move a busy

@@ -67,10 +67,12 @@ unencrypted. Neither is the classic VNC password, which macOS only offers when
 
 In the default `--scale native`, tuiview asks the Mac for a virtual display exactly
 the size of the pane, so one Mac pixel is one pane pixel, and asks again when the pane
-is resized. macOS 15.6 replaces its main display with the virtual one for as long as
-any viewer is connected: windows move onto it, and every viewer sees that size. When
-the last viewer disconnects the Mac goes back to its own display. `--scale fit` leaves
-the Mac's display alone and scales it into the pane instead.
+is resized. macOS 15.6 replaces its main display with the virtual one: windows move
+onto it, and every viewer sees that size. It also keeps that size after the last
+viewer leaves (seen on mini: back to 1920x1080 for a moment, then the virtual size
+again), so on the way out tuiview puts the display back to the size it found, or to
+`--mac-home-size WxH` if given. A tuiview that is killed rather than quit cannot do
+that. `--scale fit` leaves the Mac's display alone and scales it into the pane instead.
 
 Zoom changes how big the Mac's interface looks, the way Cmd-plus and Cmd-minus do in a
 browser: `Ctrl+A` then `+` makes it bigger, `-` makes it smaller for more room, and

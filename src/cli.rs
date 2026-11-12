@@ -29,6 +29,14 @@ pub struct Args {
     #[arg(long)]
     pub any_network: bool,
 
+    /// The display size to leave a Mac at when tuiview quits, as WIDTHxHEIGHT.
+    ///
+    /// In native scaling tuiview gives a Mac a virtual display the size of the pane,
+    /// and macOS keeps that size after everyone disconnects. On the way out tuiview
+    /// puts back the size the Mac had when it connected, or this one if given.
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    pub mac_home_size: Option<(u16, u16)>,
+
     /// Neither read a Mac password from the keychain nor offer to keep one there.
     #[arg(long)]
     pub no_keychain: bool,
@@ -242,6 +250,19 @@ impl Args {
     pub fn prefix_char(&self) -> char {
         self.prefix.to_ascii_lowercase()
     }
+}
+
+/// `1920x1080` as a pair.
+fn parse_size(s: &str) -> Result<(u16, u16), String> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("expected WIDTHxHEIGHT, got {s}"))?;
+    let w: u16 = w.trim().parse().map_err(|_| format!("bad width in {s}"))?;
+    let h: u16 = h.trim().parse().map_err(|_| format!("bad height in {s}"))?;
+    if w < 320 || h < 240 {
+        return Err(format!("{s} is smaller than 320x240"));
+    }
+    Ok((w, h))
 }
 
 /// Split `vnc://user@host...` into the account, if there is one, and the rest.

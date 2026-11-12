@@ -104,6 +104,9 @@ struct VncInner {
     events: Option<Sender<VncEvent>>,
 }
 
+/// An Apple session's key from the login, and the display size to leave the Mac at.
+pub(super) type AppleSetup = ([u8; 16], Option<(u16, u16)>);
+
 /// What the read loop needs for an Apple session: the handle that applies a
 /// rekey arriving inside the record layer, the state shared with the writer,
 /// a way to send the messages the Mac's announcements call for, and its
@@ -128,13 +131,13 @@ impl VncInner {
         encodings: Vec<VncEncoding>,
         quality: Option<u8>,
         compression: Option<u8>,
-        apple_key: Option<[u8; 16]>,
+        apple_key: Option<AppleSetup>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if let Some(key) = apple_key {
-            return Self::new_apple(stream, shared, pixel_format, &encodings, key).await;
+        if let Some((key, home)) = apple_key {
+            return Self::new_apple(stream, shared, pixel_format, &encodings, key, home).await;
         }
         let (output_tx, output_rx) = channel(CHANNEL_SIZE);
         let (input_tx, input_rx) = channel(CHANNEL_SIZE);
@@ -233,6 +236,7 @@ impl VncInner {
         wanted_format: Option<PixelFormat>,
         encodings: &[VncEncoding],
         wrap_key: [u8; 16],
+        home_size: Option<(u16, u16)>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -311,7 +315,14 @@ impl VncInner {
         }
         records.flush().await?;
 
-        let state = Arc::new(std::sync::Mutex::new(AppleState::new((width, height))));
+        let mut apple_state = AppleState::new((width, height));
+        apple_state.home = home_size
+            .map(apple::display_size)
+            .unwrap_or((width, height));
+        // A home size given outright is where the Mac is left whatever this session
+        // does, which is how a Mac left at some earlier pane's size gets its own back.
+        apple_state.resized = home_size.is_some();
+        let state = Arc::new(std::sync::Mutex::new(apple_state));
         let mut apple_reader = AppleReader {
             rekey,
             state: state.clone(),
@@ -408,6 +419,7 @@ impl VncInner {
                     return None;
                 }
                 state.requested = Some(size);
+                state.resized = true;
                 Some(ClientMsg::Raw(apple_wire::set_display_configuration(
                     size.0,
                     size.1,
@@ -498,6 +510,50 @@ impl VncInner {
         }
     }
 
+    /// Ask a Mac to go back to its home size, if this session changed it, and wait
+    /// briefly for it to do so.
+    async fn restore_mac_display(&mut self) {
+        let Some(state) = self.apple.clone() else {
+            return;
+        };
+        if self.closed {
+            return;
+        }
+        let (home, now, resized) = {
+            let s = lock_state(&state);
+            (s.home, s.framebuffer, s.resized)
+        };
+        if !resized || home == now || home.0 == 0 || home.1 == 0 {
+            return;
+        }
+        info!("putting the Mac's display back to {}x{}", home.0, home.1);
+        let msg = ClientMsg::Raw(apple_wire::set_display_configuration(
+            home.0,
+            home.1,
+            1,
+            (0, 0),
+            false,
+        ));
+        if self.input_ch.send(msg).await.is_err() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if lock_state(&state).framebuffer == home {
+                info!("the Mac's display is back to {}x{}", home.0, home.1);
+                return;
+            }
+            // The reader updates the size; drain events so it is never blocked on a
+            // full channel while we wait.
+            while self.output_ch.try_recv().is_ok() {}
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        warn!(
+            "the Mac did not confirm going back to {}x{}",
+            home.0, home.1
+        );
+    }
+
     fn close(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
@@ -526,7 +582,7 @@ impl VncClient {
         encodings: Vec<VncEncoding>,
         quality: Option<u8>,
         compression: Option<u8>,
-        apple_key: Option<[u8; 16]>,
+        apple_key: Option<AppleSetup>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -573,8 +629,13 @@ impl VncClient {
     }
 
     /// Stop the engine and release its tasks.
+    ///
+    /// A Mac this session gave a virtual display is first put back to its home size:
+    /// macOS 15.6 keeps the last virtual display's size after the last viewer leaves.
     pub async fn close(&self) {
-        self.inner.lock().await.close();
+        let mut inner = self.inner.lock().await;
+        inner.restore_mac_display().await;
+        inner.close();
     }
 }
 
