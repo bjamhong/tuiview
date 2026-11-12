@@ -38,7 +38,7 @@ fn a_frame_is_never_composed_from_half_an_update() {
         },
         (1024, 768),
         &[],
-        &[("DESKTUI_MAX_PARTIAL_WAIT_MS", "60000")],
+        &[("TUIVIEW_MAX_PARTIAL_WAIT_MS", "60000")],
     );
     // From the settled session on, not from the first frame. Until the server has granted
     // the size and the client has adopted it, the picture on screen is *meant* to be in
@@ -556,7 +556,7 @@ fn the_round_trip_is_measured_with_a_fence_once_frames_are_pushed() {
     // server's own fence.
     let probe = server
         .wait_for(Duration::from_secs(10), |r| match r {
-            Request::Fence { payload, .. } => payload == b"desktui-rtt",
+            Request::Fence { payload, .. } => payload == b"tuiview-rtt",
             _ => false,
         })
         .expect("no latency probe was sent");

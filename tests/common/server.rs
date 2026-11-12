@@ -121,7 +121,7 @@ pub struct Extensions {
 /// deadline, and a test cannot tell a seam the client was entitled to from the bug of
 /// drawing one it was not -- what reaches the terminal says which rectangles a frame
 /// carried, never how long the client had waited. So the deadline is set explicitly by the
-/// tests that care, through `DESKTUI_MAX_PARTIAL_WAIT_MS`: out of reach for the one that
+/// tests that care, through `TUIVIEW_MAX_PARTIAL_WAIT_MS`: out of reach for the one that
 /// means to prove the waiting, and far under this stall for the one that means to prove the
 /// deadline still fires.
 pub const SPLIT_STALL: Duration = Duration::from_millis(100);

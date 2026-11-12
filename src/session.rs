@@ -71,7 +71,7 @@ const MAX_PARTIAL_WAIT: Duration = Duration::from_millis(250);
 /// table, because nothing on the wire distinguishes a seam the client was entitled to draw
 /// from the bug of drawing one it was not -- and a shared machine under load will cross any
 /// wall-clock deadline eventually. Read once, at the start of a session.
-const PARTIAL_WAIT_ENV: &str = "DESKTUI_MAX_PARTIAL_WAIT_MS";
+const PARTIAL_WAIT_ENV: &str = "TUIVIEW_MAX_PARTIAL_WAIT_MS";
 
 fn max_partial_wait() -> Duration {
     std::env::var(PARTIAL_WAIT_ENV)
@@ -1283,7 +1283,7 @@ impl<B: Backend> Session<B> {
         // What this is connected to, which is the one thing on the left worth reading
         // without looking for it.
         let name = if self.server_name.is_empty() {
-            " desktui".to_string()
+            " tuiview".to_string()
         } else {
             format!(" {}", self.server_name)
         };

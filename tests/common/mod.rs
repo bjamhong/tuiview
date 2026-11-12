@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::{Condvar, LazyLock};
 use std::time::{Duration, Instant};
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_desktui");
+pub const BIN: &str = env!("CARGO_BIN_EXE_tuiview");
 
 /// The escape that opens a frame. The client wraps each draw in synchronised output,
 /// so one of these begins everything a single frame has to say.
@@ -195,7 +195,7 @@ impl FakeTerm {
                 Ok(())
             });
         }
-        let child = cmd.spawn().expect("failed to start desktui");
+        let child = cmd.spawn().expect("failed to start tuiview");
 
         // Drain continuously, the way a terminal does.
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -539,7 +539,7 @@ pub fn tail(buf: &[u8]) -> String {
     let text = String::from_utf8_lossy(buf);
     let mut lines: Vec<&str> = text
         .split('\x1b')
-        .filter(|s| s.contains("desktui") || s.contains("1:1") || s.contains("error"))
+        .filter(|s| s.contains("tuiview") || s.contains("1:1") || s.contains("error"))
         .collect();
     lines.dedup();
     let n = lines.len();

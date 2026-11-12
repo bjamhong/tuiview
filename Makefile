@@ -1,26 +1,26 @@
-# desktui
+# tuiview
 #
 # `make desktop` brings up a VNC-served XFCE desktop in Docker and prints the
 # command to connect to it. Everything else is the usual cargo work.
 
 SHELL := /bin/bash
 
-IMAGE       ?= desktui-desktop
-CONTAINER   ?= desktui-desktop
+IMAGE       ?= tuiview-desktop
+CONTAINER   ?= tuiview-desktop
 VNC_PORT    ?= 5901
 # 127.0.0.1 on purpose. VNC password authentication is DES with an eight character
 # key and the session that follows is unencrypted, so this stays on the loopback
 # interface; reach a remote one through an ssh tunnel instead.
 BIND_ADDR   ?= 127.0.0.1
 GEOMETRY    ?= 1280x800
-VNC_PASSWORD ?= desktui
+VNC_PASSWORD ?= tuiview
 SERVER      ?= localhost::$(VNC_PORT)
 
 .DEFAULT_GOAL := help
 
 ## help: list the targets
 help:
-	@printf '\ndesktui\n\n'
+	@printf '\ntuiview\n\n'
 	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/^## /  /' | awk -F': *' '{printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' | sed 's/^    //'
 	@printf '\nConnecting:\n'
 	@printf '  make desktop && make run\n\n'
@@ -115,7 +115,7 @@ test-live:
 		printf 'the desktop is not running; start it with: make desktop\n' >&2; \
 		exit 1; \
 	}
-	DESKTUI_TEST_SERVER='$(SERVER)' DESKTUI_TEST_PASSWORD='$(VNC_PASSWORD)' \
+	TUIVIEW_TEST_SERVER='$(SERVER)' TUIVIEW_TEST_PASSWORD='$(VNC_PASSWORD)' \
 		cargo test --test live -- --ignored --test-threads=1
 
 ## perf: time the compose pipeline

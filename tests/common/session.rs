@@ -72,7 +72,7 @@ pub fn start_with(ext: Extensions, remote: (u16, u16), extra: &[&str]) -> (FakeS
 
 /// As [`start_with`], with environment for the client.
 ///
-/// `DESKTUI_MAX_PARTIAL_WAIT_MS` is the one worth knowing about: it is how long a frame
+/// `TUIVIEW_MAX_PARTIAL_WAIT_MS` is the one worth knowing about: it is how long a frame
 /// will wait for the update it would be drawing to finish arriving before drawing the seam
 /// instead, which is a deadline no test can prove the right side of. A machine loaded
 /// enough -- the whole suite in parallel, several servers and ptys at once -- crosses any

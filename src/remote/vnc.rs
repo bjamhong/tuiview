@@ -22,7 +22,7 @@ use crate::rfb::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Marks a fence as our own latency probe rather than a synchronisation request.
-const RTT_PROBE_MARKER: &[u8] = b"desktui-rtt";
+const RTT_PROBE_MARKER: &[u8] = b"tuiview-rtt";
 
 /// What to ask the server for, once connected.
 #[derive(Debug, Clone, Copy, Default)]
