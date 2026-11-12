@@ -16,6 +16,21 @@ change.
 - **A frame costs 46-61 ms**, from tuiview's request to the end of the Mac's update, as the
   status line showed. With 5 ms of network, most of it is the Mac encoding and sending the
   update, and tuiview decoding it.
+- **Measured against an animation (2026-11-12, a Mac mini on macOS 15.6 over Wi-Fi, an
+  824x1040 virtual display, a browser page animating at 60 fps).** Updates per second:
+  - Zlib, the default: 30-36 full-window, 26-37 for a small moving square. The Mac
+    re-sends about 0.35 MP per update either way, so its encoding sets the pace.
+  - Asking for the next update as soon as one starts arriving: no consistent change.
+  - No requests at all after the first picture, on the session's own display: nothing.
+    A Mac does not push in standard mode, whoever owns the display.
+  - ZRLE 27-29; Raw 7.5-9 (bandwidth: about 10 MB/s); Tight is not offered (the Mac
+    falls back to Raw); Zlib with a compression-level pseudo-encoding: unchanged.
+  - Apple's 16-bit ("thousands", 1002) 24-35 and 4-bit grey (1001) 36-38: no gain.
+  - Apple's MVS (1011), its lossy adaptive codec: 52-57. The only public description of
+    the format is GPL-3.0 code (Open Screen Sharing), so tuiview does not decode it.
+  - Zoomed to 200% (a 408x520 display, enlarged by the terminal): 47-54.
+  - tuiview used 7-9% CPU and Rex 20-30% at 30 fps, so neither is the limit.
+  - Zlib carries about 0.74 MB/s of this animation; the network is not the limit.
 
 - **Phone data (2026-11-12, Rex's iPhone app over Tailscale).** With the pane on the
   phone, the Rex server sent the phone about 5.8 MB/s while tuiview drew as fast as the
@@ -30,21 +45,19 @@ change.
 ## Apple's protocol
 
 1. **Pulled, not pushed (protocol).** A Mac keeps one update request at a time, and
-   DeskVNC found it pushes nothing after AutoFrameBufferUpdate while the viewer shares the
-   Mac's real displays. So every frame costs a round trip plus encoding. tuiview now gives
-   the Mac a virtual display (SetDisplayConfiguration), which is the case DeskVNC did not
-   observe. **Check:** log whether updates arrive without a request after the opening; if
-   they do, stop pulling and save a round trip per frame.
-2. **Lossless zlib only (protocol, on our path).** The session asks for Zlib, ZRLE,
-   CopyRect and Raw, all lossless, so the Mac's encoding cost grows with every changed
-   pixel. Apple's own viewer has other encodings (Open Screen Sharing has a decoder for
-   one it calls MVS). **Check:** what Apple's viewer negotiates in standard mode, and
-   whether the Mac then encodes faster.
+   pushes nothing after AutoFrameBufferUpdate, on its real displays (DeskVNC) or on a
+   virtual display the session made (measured above). Every frame costs a round trip plus
+   encoding, and asking early does not overlap them.
+2. **Lossless zlib only (protocol, on our path).** Of what tuiview can decode, Zlib is
+   the fastest a Mac sends. Apple's MVS is about 1.7 times faster (measured above), but
+   decoding it needs a description of the format that is not GPL.
 3. **High Performance mode (protocol).** Apple's fast path: HEVC or H.264 video over
    SRTP/UDP at 30 or 60 fps, with virtual displays, for Apple silicon Macs on macOS 14 or
    later. This is the biggest possible win and the biggest job: media negotiation,
    SRTP, a VideoToolbox decoder, and UDP ports 5900-5902 open between the Macs. Open
-   Screen Sharing implements it (GPL; read it for the protocol, don't copy it).
+   Screen Sharing implements it (GPL; read it for the protocol, don't copy it). It
+   learns that a Mac offers it from an extended ServerInit, which a Mac on macOS 15.6
+   does not send to tuiview's ClientInit.
 
 ## tuiview and the terminal
 
@@ -54,7 +67,9 @@ change.
    is already the fast one. **Check:** the frame time in Rex against Ghostty on the same
    session.
 5. **Rex's own image path (terminal).** Image data goes from the Rex server to the Rex
-   app. Its cost is unknown. **Check:** same session, same pane size, Rex against Ghostty.
+   app. At 30 fps of 824x1040 the server used about 20% CPU and the app about 30%, so it
+   is not what holds the rate down yet. **Check:** same session, same pane size, Rex
+   against Ghostty, once the Mac can send faster.
 6. **Display size (both).** A pane-sized virtual display is fewer pixels than the Mac's
    own 1920x1080, so less to encode and send. A Retina (HiDPI) display would be four times the
    pixels: sharper, slower.
