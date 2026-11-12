@@ -117,6 +117,26 @@ pub struct Layout {
     pub scale: f64,
 }
 
+/// Keep a resampling source box inside the picture.
+///
+/// The box is the destination region times the layout's ratio, in floating point, and
+/// a region that ends at the edge of the destination can come out a hair past the edge
+/// of the source. The resampler refuses such a box, and the frame used to be dropped
+/// with it; the same region was owed again next frame, so a picture at an unlucky ratio
+/// stayed blank. Seen when a Mac's display changed size under a scaled layout.
+fn clamp_crop(crop: (f64, f64, f64, f64), src: Rect, fb: (u32, u32)) -> (f64, f64, f64, f64) {
+    let right = f64::from((src.x + src.w).min(fb.0));
+    let bottom = f64::from((src.y + src.h).min(fb.1));
+    let x = crop.0.clamp(f64::from(src.x), right);
+    let y = crop.1.clamp(f64::from(src.y), bottom);
+    (
+        x,
+        y,
+        crop.2.min(right - x).max(0.0),
+        crop.3.min(bottom - y).max(0.0),
+    )
+}
+
 impl Layout {
     /// Work out the layout for a source of `src_w` x `src_h`.
     ///
@@ -873,6 +893,8 @@ impl Renderer {
 
     /// Compose the dirty tiles into `out`.
     ///
+    /// (See [`clamp_crop`] for why the source box is clamped.)
+    ///
     /// The caller wraps this in synchronised-output markers and adds its own
     /// chrome; nothing here writes to the terminal directly.
     pub fn compose(&mut self, fb: &Framebuffer, out: &mut Vec<u8>) -> FrameStats {
@@ -901,11 +923,15 @@ impl Renderer {
                 // scale, or the region would land a fraction of a pixel off the rest.
                 let per_x = f64::from(self.layout.src.w) / f64::from(self.layout.dst_w);
                 let per_y = f64::from(self.layout.src.h) / f64::from(self.layout.dst_h);
-                let crop = (
-                    f64::from(self.layout.src.x) + f64::from(region.x) * per_x,
-                    f64::from(self.layout.src.y) + f64::from(region.y) * per_y,
-                    f64::from(region.w) * per_x,
-                    f64::from(region.h) * per_y,
+                let crop = clamp_crop(
+                    (
+                        f64::from(self.layout.src.x) + f64::from(region.x) * per_x,
+                        f64::from(self.layout.src.y) + f64::from(region.y) * per_y,
+                        f64::from(region.w) * per_x,
+                        f64::from(region.h) * per_y,
+                    ),
+                    self.layout.src,
+                    (fb.width(), fb.height()),
                 );
                 if let Err(err) =
                     self.scaler
@@ -1010,6 +1036,25 @@ impl Renderer {
             }
         }
         self.owing = 0;
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn a_crop_a_hair_past_the_edge_is_pulled_back_inside() {
+        let src = Rect::new(0, 0, 536, 1040);
+        // 1040 / 1044 * 1044 in floating point is not always 1040.
+        let (x, y, w, h) = clamp_crop((0.0, 900.0, 536.000_000_1, 140.000_000_2), src, (536, 1040));
+        assert!(x + w <= 536.0 && y + h <= 1040.0, "{x} {y} {w} {h}");
+        assert_eq!((x, y), (0.0, 900.0));
+        // Inside already: untouched.
+        assert_eq!(
+            clamp_crop((10.0, 20.0, 30.0, 40.0), src, (536, 1040)),
+            (10.0, 20.0, 30.0, 40.0)
+        );
     }
 }
 

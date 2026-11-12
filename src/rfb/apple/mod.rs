@@ -52,7 +52,18 @@ pub const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
 const MAX_PRELUDE_MESSAGES: usize = 64;
 
 /// How long a full update request may hold back incremental ones.
-pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(10);
+pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(4);
+
+/// Smallest virtual display asked for. A pane being dragged passes through sizes no
+/// one wants a desktop at.
+pub const MIN_DISPLAY: (u16, u16) = (320, 240);
+
+/// The size a Mac will make a virtual display of: it rounds each side down to a
+/// multiple of 8 (asked for 540x1044, macOS 15.6 made 536x1040).
+pub fn display_size(want: (u16, u16)) -> (u16, u16) {
+    let snap = |v: u16, min: u16| (v.max(min) / 8) * 8;
+    (snap(want.0, MIN_DISPLAY.0), snap(want.1, MIN_DISPLAY.1))
+}
 
 /// The share of the screen an update has to cover to count as the answer to a
 /// full request. DeskVNC's figure.
@@ -230,6 +241,9 @@ pub struct AppleState {
     pub framebuffer: (u16, u16),
     /// A virtual display of this size was asked for and has not arrived.
     pub requested: Option<(u16, u16)>,
+    /// The pixels the updates since the last full request have covered, as one
+    /// bounding box: a Mac may answer a full request over several updates.
+    pub full_damage: Option<crate::remote::Rect>,
 }
 
 impl AppleState {
@@ -242,12 +256,14 @@ impl AppleState {
             logical: None,
             framebuffer,
             requested: None,
+            full_damage: None,
         }
     }
 
     pub fn full_sent(&mut self) {
         self.full_pending = true;
         self.full_at = Some(Instant::now());
+        self.full_damage = None;
     }
 
     /// Whether an incremental request may go out now.
@@ -266,12 +282,31 @@ impl AppleState {
         if !self.full_pending {
             return;
         }
-        let Some(d) = damage else { return };
+        if let Some(d) = damage {
+            self.full_damage = Some(match self.full_damage {
+                None => d,
+                Some(a) => {
+                    let x0 = a.x.min(d.x);
+                    let y0 = a.y.min(d.y);
+                    let x1 = (a.x as u32 + a.width as u32).max(d.x as u32 + d.width as u32);
+                    let y1 = (a.y as u32 + a.height as u32).max(d.y as u32 + d.height as u32);
+                    crate::remote::Rect {
+                        x: x0,
+                        y: y0,
+                        width: (x1 - x0 as u32).min(u16::MAX as u32) as u16,
+                        height: (y1 - y0 as u32).min(u16::MAX as u32) as u16,
+                    }
+                }
+            });
+        }
         let screen = self.framebuffer.0 as f64 * self.framebuffer.1 as f64;
-        let covered = d.width as f64 * d.height as f64;
+        let covered = self
+            .full_damage
+            .map_or(0.0, |d| d.width as f64 * d.height as f64);
         if (screen > 0.0 && covered >= screen * FULL_ANSWER_COVERAGE) || self.full_overdue() {
             self.full_pending = false;
             self.full_at = None;
+            self.full_damage = None;
         }
     }
 
@@ -325,6 +360,32 @@ mod tests {
             height: 100,
         }));
         assert!(a.incremental_allowed());
+    }
+
+    #[test]
+    fn a_full_answer_may_come_over_several_updates() {
+        let mut a = AppleState::new((100, 100));
+        a.update_finished(Some(crate::remote::Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+        }));
+        assert!(!a.incremental_allowed());
+        a.update_finished(Some(crate::remote::Rect {
+            x: 0,
+            y: 50,
+            width: 100,
+            height: 50,
+        }));
+        assert!(a.incremental_allowed());
+    }
+
+    #[test]
+    fn display_sizes_round_down_to_eights_with_a_floor() {
+        assert_eq!(display_size((540, 1044)), (536, 1040));
+        assert_eq!(display_size((900, 500)), (896, 496));
+        assert_eq!(display_size((40, 30)), (320, 240));
     }
 
     #[test]

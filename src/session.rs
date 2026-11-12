@@ -53,6 +53,16 @@ const UPDATE_WATCHDOG: Duration = Duration::from_secs(1);
 /// finish makes maximising or going full screen feel like it did not take.
 const RESIZE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long to wait for the answer to a resize request before taking the size the
+/// server has as its answer. A Mac rounds a display down to a multiple of 8 and says
+/// nothing when that leaves it the size it already was; waiting for ever would leave
+/// every later resize unasked.
+const RESIZE_PATIENCE: Duration = Duration::from_secs(3);
+
+/// How far the remote size may be from the terminal's and still be drawn 1:1 in
+/// native mode, with a thin border, rather than scaled. A Mac rounds to multiples of 8.
+const NATIVE_SLACK: u16 = 16;
+
 /// Floor on the gap between two update requests, so a server that answers an
 /// incremental request instantly cannot spin us at full speed.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(2);
@@ -257,6 +267,8 @@ struct Session<B: Backend> {
     remote: (u16, u16),
     screens: Vec<ScreenInfo>,
     resize: Resize,
+    /// When the outstanding resize request went out.
+    resize_asked_at: Instant,
     /// The size of the last request actually sent.
     ///
     /// Servers may accept a request and then snap to a mode of their own. Asking
@@ -378,6 +390,7 @@ impl<B: Backend> Session<B> {
             remote,
             screens: Vec::new(),
             resize: Resize::Probing,
+            resize_asked_at: Instant::now(),
             requested_size: None,
             awaiting_update: true, // the engine asks for the first frame itself
             requested_at: Instant::now(),
@@ -706,11 +719,21 @@ impl<B: Backend> Session<B> {
 
     /// The mode the picture is laid out in. Native at any zoom but 100% asks for a
     /// desktop of another size than the terminal's on purpose, so it is fitted.
+    ///
+    /// So is a remote that is not (yet) the size asked for: while a resize is on its way,
+    /// the old picture stretched to the new pane looks like the pane growing, where 1:1
+    /// left part of the pane blank until the server caught up.
     fn layout_mode(&self) -> ScaleMode {
-        if self.mode == ScaleMode::Native && self.zoom != 100 {
+        if self.mode != ScaleMode::Native {
+            return self.mode;
+        }
+        let (tw, th) = self.target_size();
+        let close = self.remote.0.abs_diff(tw) <= NATIVE_SLACK
+            && self.remote.1.abs_diff(th) <= NATIVE_SLACK;
+        if self.zoom != 100 || (!close && self.remote.0 > 0 && self.remote.1 > 0) {
             ScaleMode::Fit
         } else {
-            self.mode
+            ScaleMode::Native
         }
     }
 
@@ -789,6 +812,7 @@ impl<B: Backend> Session<B> {
 
         tracing::info!("asking the server for {}x{}", want.0, want.1);
         self.resize = Resize::Waiting { want };
+        self.resize_asked_at = Instant::now();
         self.requested_size = Some(want);
         self.requested_at = Instant::now();
         self.backend
@@ -1118,6 +1142,24 @@ impl<B: Backend> Session<B> {
             {
                 self.request_native_size(false).await?;
             }
+        }
+
+        // A resize nobody answered: take the size the server has, so the next one can
+        // be asked for.
+        if let Resize::Waiting { want } = self.resize
+            && self.resize_asked_at.elapsed() >= RESIZE_PATIENCE
+        {
+            tracing::info!(
+                "no answer to {}x{} after {:?}; keeping {}x{}",
+                want.0,
+                want.1,
+                RESIZE_PATIENCE,
+                self.remote.0,
+                self.remote.1
+            );
+            self.resize = Resize::Native;
+            self.relayout();
+            self.request_native_size(false).await?;
         }
 
         // With frames arriving unbidden there is no request to time, so ask for a

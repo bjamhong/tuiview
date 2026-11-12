@@ -99,6 +99,9 @@ struct VncInner {
     /// Set for a macOS Screen Sharing session, whose requests and messages
     /// follow Apple's rules rather than RFC 6143's.
     apple: Option<Arc<std::sync::Mutex<AppleState>>>,
+    /// Events the writer side has to report itself: the answer to a resize that
+    /// needs no message, in an Apple session.
+    events: Option<Sender<VncEvent>>,
 }
 
 /// What the read loop needs for an Apple session: the handle that applies a
@@ -217,6 +220,7 @@ impl VncInner {
             tasks: vec![reader, writer],
             closed: false,
             apple: None,
+            events: None,
         })
     }
 
@@ -316,6 +320,7 @@ impl VncInner {
             clipboard,
         };
 
+        let events = output_tx.clone();
         let (read_half, write_half) = tokio::io::split(records);
         let reader = tokio::spawn(async move {
             let mut reader = BufReader::with_capacity(READ_BUFFER, read_half);
@@ -353,6 +358,7 @@ impl VncInner {
             tasks: vec![reader, writer],
             closed: false,
             apple: Some(state),
+            events: Some(events),
         })
     }
 
@@ -390,10 +396,21 @@ impl VncInner {
             // A size of our own becomes a virtual display of that size. The Mac
             // answers with a DesktopSize, which the reader turns into the reply.
             X11Event::SetDesktopSize { width, height, .. } => {
-                lock_state(state).requested = Some((width, height));
+                // Ask for what the Mac will make, so its answer is the size asked for.
+                let size = apple::display_size((width, height));
+                let mut state = lock_state(state);
+                if size == state.framebuffer {
+                    // Nothing would change, and the Mac would say nothing. Answer here.
+                    drop(state);
+                    if let Some(events) = &self.events {
+                        let _ = events.try_send(VncEvent::DesktopLayout(apple_layout(size, 1)));
+                    }
+                    return None;
+                }
+                state.requested = Some(size);
                 Some(ClientMsg::Raw(apple_wire::set_display_configuration(
-                    width,
-                    height,
+                    size.0,
+                    size.1,
                     1,
                     (0, 0),
                     false,

@@ -871,17 +871,18 @@ async fn a_size_of_our_own_becomes_a_virtual_display() {
             break layout;
         }
     };
+    // 900x500 is asked for as 896x496, what a Mac makes of it.
     assert!(reply.is_reply_to_us());
     assert_eq!(reply.status, crate::remote::ResizeStatus::Success);
-    assert_eq!((reply.screen.width, reply.screen.height), (900, 500));
-    assert_eq!(client.resolution().await, (900, 500));
+    assert_eq!((reply.screen.width, reply.screen.height), (896, 496));
+    assert_eq!(client.resolution().await, (896, 496));
 
     tokio::time::timeout(std::time::Duration::from_secs(20), mac)
         .await
         .expect("the fake Mac finished")
         .unwrap();
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.display_request, Some(((900, 500), (900, 500))));
+    assert_eq!(seen.display_request, Some(((896, 496), (896, 496))));
     assert!(
         seen.finished,
         "the Mac's new size was followed by a full request"
