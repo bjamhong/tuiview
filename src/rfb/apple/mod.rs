@@ -54,6 +54,14 @@ const MAX_PRELUDE_MESSAGES: usize = 64;
 /// How long a full update request may hold back incremental ones.
 pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(4);
 
+/// The largest size, in pixels, every virtual display request says the display may
+/// grow to. macOS fixes a virtual display's maximum when it makes it (Open Screen
+/// Sharing: the agent passes it on as `maximumSizeInPixels`) and ignores later
+/// requests beyond it: mini made a 640x368 display and then answered nothing to
+/// 800x944, nor to 1920x1080 to put it back. 5K leaves room for any pane and for
+/// zooming out.
+pub const MAX_DISPLAY: (u32, u32) = (5120, 2880);
+
 /// Smallest virtual display asked for. A pane being dragged passes through sizes no
 /// one wants a desktop at.
 pub const MIN_DISPLAY: (u16, u16) = (320, 240);

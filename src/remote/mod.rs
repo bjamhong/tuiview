@@ -253,6 +253,14 @@ pub trait Backend {
 
     /// Stop, releasing whatever tasks the backend is running.
     async fn close(&self);
+
+    /// How long the terminal's size should hold still before the remote is asked to
+    /// match it. Zero answers a drag while it happens; a remote for which a resize is
+    /// expensive (a Mac rebuilds a virtual display, and hung up after about 25 of them
+    /// in 7 s) gets one request once the size has settled.
+    fn resize_settle(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
 }
 
 /// Somewhere to connect to, and the credentials for it.

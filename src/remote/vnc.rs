@@ -165,7 +165,8 @@ impl Connect for Vnc {
                 // answer SetEncodings before it sends a single rectangle, and
                 // continuous updates enabled for a 0x0 rectangle is a black screen.
                 let size = client.resolution().await;
-                Ok(VncBackend::new(client, size, self.opts))
+                let apple = client.is_apple().await;
+                Ok(VncBackend::new(client, size, self.opts, apple))
             }
             Err(VncError::NoPassword) => Err(ConnectError::NeedsPassword),
             Err(VncError::HostKeyUnknown { fingerprint, bits }) => {
@@ -313,12 +314,18 @@ struct State {
 pub struct VncBackend {
     client: VncClient,
     state: Mutex<State>,
+    /// macOS Screen Sharing, where a resize is a virtual display rebuilt.
+    apple: bool,
 }
 
+/// How long a Mac's pane has to hold its size before a new display is asked for.
+const APPLE_RESIZE_SETTLE: Duration = Duration::from_millis(600);
+
 impl VncBackend {
-    fn new(client: VncClient, size: (u16, u16), opts: Options) -> Self {
+    fn new(client: VncClient, size: (u16, u16), opts: Options, apple: bool) -> Self {
         Self {
             client,
+            apple,
             state: Mutex::new(State {
                 size,
                 clipboard_wanted: opts.clipboard,
@@ -610,6 +617,14 @@ impl super::Backend for VncBackend {
 
     async fn close(&self) {
         self.client.close().await;
+    }
+
+    fn resize_settle(&self) -> Duration {
+        if self.apple {
+            APPLE_RESIZE_SETTLE
+        } else {
+            Duration::ZERO
+        }
     }
 }
 

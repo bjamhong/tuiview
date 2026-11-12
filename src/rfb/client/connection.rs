@@ -424,7 +424,7 @@ impl VncInner {
                     size.0,
                     size.1,
                     1,
-                    (0, 0),
+                    apple::MAX_DISPLAY,
                     false,
                 )))
             }
@@ -531,7 +531,7 @@ impl VncInner {
             home.0,
             home.1,
             1,
-            (0, 0),
+            apple::MAX_DISPLAY,
             false,
         ));
         if self.input_ch.send(msg).await.is_err() {
@@ -604,7 +604,6 @@ impl VncClient {
     }
 
     /// Whether this is a macOS Screen Sharing session.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn is_apple(&self) -> bool {
         self.inner.lock().await.apple.is_some()
     }

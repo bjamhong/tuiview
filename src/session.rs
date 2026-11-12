@@ -354,6 +354,9 @@ struct Session<B: Backend> {
     last_stats: FrameStats,
     dropped: u64,
     pending_metrics: Option<Instant>,
+    /// When to ask the remote to match the terminal, once its size has held still
+    /// for the backend's settle time. Pushed back by every resize before then.
+    native_due: Option<Instant>,
     /// When a resize was last acted on, which is what [`RESIZE_INTERVAL`] is measured
     /// from: the first after a lull goes through at once, and a stream is thinned.
     metrics_applied_at: Option<Instant>,
@@ -424,6 +427,7 @@ impl<B: Backend> Session<B> {
             last_stats: FrameStats::default(),
             dropped: 0,
             pending_metrics: None,
+            native_due: None,
             metrics_applied_at: None,
             quit: false,
         })
@@ -667,8 +671,11 @@ impl<B: Backend> Session<B> {
                     self.on_remote_size(layout.screen, None).await?;
                     // The terminal may have been resized again while the request
                     // was in flight, so check we are still in sync. A no-op unless
-                    // our own target actually moved.
-                    self.request_native_size(false).await?;
+                    // our own target actually moved; left to the settle timer when
+                    // the size is still moving.
+                    if self.native_due.is_none() {
+                        self.request_native_size(false).await?;
+                    }
                 }
                 // The server passed the request on and cannot say yet, so keep
                 // waiting: a later layout may report success.
@@ -762,10 +769,30 @@ impl<B: Backend> Session<B> {
         self.mode = ScaleMode::Native;
         self.pan = (0, 0);
         self.requested_size = None;
-        self.request_native_size(true).await?;
         self.relayout();
+        if self.backend.resize_settle().is_zero() {
+            self.request_native_size(true).await?;
+        } else {
+            // A run of presses becomes one request for where it ends up.
+            if matches!(self.resize, Resize::Waiting { .. }) {
+                self.resize = Resize::Native;
+            }
+            self.ask_for_native_size_when_settled().await?;
+        }
         self.set_note(format!("zoom {next}%"));
         Ok(())
+    }
+
+    /// Ask the remote to match the terminal now, or once the size has settled if the
+    /// backend wants that.
+    async fn ask_for_native_size_when_settled(&mut self) -> Result<()> {
+        let settle = self.backend.resize_settle();
+        if settle.is_zero() {
+            self.request_native_size(false).await
+        } else {
+            self.native_due = Some(Instant::now() + settle);
+            Ok(())
+        }
     }
 
     /// Ask the server to match the terminal exactly.
@@ -1140,8 +1167,16 @@ impl<B: Backend> Session<B> {
             if self.mode == ScaleMode::Native
                 || matches!(self.resize, Resize::Native | Resize::Waiting { .. })
             {
-                self.request_native_size(false).await?;
+                self.ask_for_native_size_when_settled().await?;
             }
+        }
+
+        // The terminal's size has held still long enough to ask the remote to match it.
+        if let Some(due) = self.native_due
+            && Instant::now() >= due
+        {
+            self.native_due = None;
+            self.request_native_size(false).await?;
         }
 
         // A resize nobody answered: take the size the server has, so the next one can
@@ -1159,7 +1194,9 @@ impl<B: Backend> Session<B> {
             );
             self.resize = Resize::Native;
             self.relayout();
-            self.request_native_size(false).await?;
+            if self.native_due.is_none() {
+                self.request_native_size(false).await?;
+            }
         }
 
         // With frames arriving unbidden there is no request to time, so ask for a
