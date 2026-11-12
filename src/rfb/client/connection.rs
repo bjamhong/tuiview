@@ -244,9 +244,28 @@ impl VncInner {
             apple_wire::CLIENT_INIT_EXCLUSIVE
         };
         stream.write_all(&[init]).await?;
-        let (name, (width, height), native) = read_server_init_fields(&mut stream).await?;
+        let (raw_name, (width, height), native) = read_server_init_raw(&mut stream).await?;
+        let (extension, name) = apple_wire::split_server_name(&raw_name);
+        match &extension {
+            Some(ext) => info!(
+                flags = format_args!("{:#x}", ext.flags),
+                max_virtual_displays = ext.max_virtual_displays(),
+                accepts_display_configuration = ext.accepts(0x1d),
+                accepts_display_select = ext.accepts(0x0d),
+                accepts = format_args!("{:02x?}", ext.accepts),
+                "what the Mac offers"
+            ),
+            None => info!("the Mac sent no ServerInit extension"),
+        }
         output_tx
             .send(VncEvent::SetResolution((width, height).into()))
+            .await?;
+        // A Mac resizes by making a virtual display of the size asked for
+        // (SetDisplayConfiguration); macOS 15.6 replaces its main display with it for
+        // as long as a viewer is connected. Saying so the way ExtendedDesktopSize
+        // would is what lets the session ask for its own size.
+        output_tx
+            .send(VncEvent::DesktopLayout(apple_layout((width, height), 0)))
             .await?;
 
         let (mut records, rekey) = apple::start_session(stream, &wrap_key).await?;
@@ -368,10 +387,23 @@ impl VncInner {
             // None of these are part of an Apple session: the clipboard has
             // its own messages, a Mac does not resize to a client, and neither
             // fences nor continuous updates were offered.
+            // A size of our own becomes a virtual display of that size. The Mac
+            // answers with a DesktopSize, which the reader turns into the reply.
+            X11Event::SetDesktopSize { width, height, .. } => {
+                lock_state(state).requested = Some((width, height));
+                Some(ClientMsg::Raw(apple_wire::set_display_configuration(
+                    width,
+                    height,
+                    1,
+                    (0, 0),
+                    false,
+                )))
+            }
+            // The clipboard has its own messages, and neither fences nor
+            // continuous updates were offered.
             X11Event::ClipboardCaps
             | X11Event::ClipboardRequest
             | X11Event::ClipboardNotify
-            | X11Event::SetDesktopSize { .. }
             | X11Event::EnableContinuousUpdates { .. }
             | X11Event::Fence { .. } => None,
         }
@@ -598,6 +630,18 @@ async fn read_server_init_fields<S>(
 where
     S: AsyncRead + Unpin,
 {
+    let (name, size, pf) = read_server_init_raw(stream).await?;
+    Ok((String::from_utf8_lossy(&name).into_owned(), size, pf))
+}
+
+/// As [`read_server_init_fields`], with the name as the bytes that came, which a
+/// Mac starts with binary flags.
+async fn read_server_init_raw<S>(
+    stream: &mut S,
+) -> Result<(Vec<u8>, (u16, u16), PixelFormat), VncError>
+where
+    S: AsyncRead + Unpin,
+{
     let screen_width = stream.read_u16().await?;
     let screen_height = stream.read_u16().await?;
     let pixel_format = PixelFormat::read(stream).await?;
@@ -608,8 +652,7 @@ where
     let mut name_buf = vec![0_u8; keep];
     stream.read_exact(&mut name_buf).await?;
     discard(stream, name_len - keep).await?;
-    let name = String::from_utf8_lossy(&name_buf).into_owned();
-    Ok((name, (screen_width, screen_height), pixel_format))
+    Ok((name_buf, (screen_width, screen_height), pixel_format))
 }
 
 /// Read and throw away `count` bytes, to stay aligned with the stream.
@@ -719,6 +762,23 @@ fn union(a: Option<Rect>, b: &Rect) -> Option<Rect> {
             }
         }
     })
+}
+
+/// A one-screen layout for an Apple session. `reason` 1 answers our own request.
+fn apple_layout(size: (u16, u16), reason: u16) -> ScreenLayout {
+    ScreenLayout {
+        screen: size.into(),
+        screens: vec![ScreenInfo {
+            id: 1,
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+            flags: 0,
+        }],
+        reason,
+        status: ResizeStatus::Success,
+    }
 }
 
 /// Ask a Mac for the whole picture again and re-arm its pushed updates, which
@@ -892,16 +952,26 @@ where
                         }
                         VncEncoding::DesktopSizePseudo => {
                             let size = (rect.rect.width, rect.rect.height);
+                            if apple.is_some() {
+                                info!(?size, "Mac desktop size");
+                            }
                             output_func(VncEvent::SetResolution(size.into())).await?;
                             if let Some(apple) = apple.as_deref_mut() {
-                                let (first, changed) = {
+                                let (first, changed, answered) = {
                                     let mut state = lock_state(&apple.state);
                                     let changed = state.framebuffer != size;
                                     state.framebuffer = size;
                                     let first =
                                         !std::mem::replace(&mut state.rearmed_after_announce, true);
-                                    (first, changed)
+                                    // A size change while a display was asked for is
+                                    // the answer, whatever size the Mac settled on.
+                                    let answered = changed && state.requested.take().is_some();
+                                    (first, changed, answered)
                                 };
+                                if answered {
+                                    output_func(VncEvent::DesktopLayout(apple_layout(size, 1)))
+                                        .await?;
+                                }
                                 // A Mac answers the SetEncodings that opens the
                                 // session with this announcement before its screen
                                 // capture is ready, and drops the full request sent
@@ -978,6 +1048,15 @@ where
                             let layout = apple_wire::parse_display_layout(&body)?;
                             if let Some(apple) = apple.as_deref_mut() {
                                 let mut size = lock_state(&apple.state).framebuffer;
+                                for d in &layout.displays {
+                                    info!(
+                                        id = d.id,
+                                        global = ?(d.global.x, d.global.y, d.global.width, d.global.height),
+                                        scaled = ?(d.scaled.x, d.scaled.y, d.scaled.width, d.scaled.height),
+                                        flags = format_args!("{:#x}", d.flags),
+                                        "Mac display"
+                                    );
+                                }
                                 if let Some((backing, logical)) = layout.sizes() {
                                     info!(
                                         ?backing,

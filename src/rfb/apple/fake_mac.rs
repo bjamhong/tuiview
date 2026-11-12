@@ -361,6 +361,10 @@ struct Seen {
     records: Vec<Vec<u8>>,
     auth_failed: bool,
     finished: bool,
+    /// Expect a SetDisplayConfiguration at the end, and answer it.
+    resize: bool,
+    /// The size a SetDisplayConfiguration asked for, in pixels and points.
+    display_request: Option<((u32, u32), (u32, u32))>,
 }
 
 async fn read_n(s: &mut DuplexStream, n: usize) -> Vec<u8> {
@@ -536,6 +540,19 @@ async fn serve(mut s: DuplexStream, password: &'static str, seen: Arc<Mutex<Seen
     read_until(&mut s, &mut rx, &seen, |b| is_request(b, 1)).await;
     read_until(&mut s, &mut rx, &seen, |b| b[0] == 5).await;
     read_until(&mut s, &mut rx, &seen, |b| b[0] == 0x1f).await;
+
+    let resize = seen.lock().unwrap().resize;
+    if resize {
+        // A virtual display of the size asked for replaces the main one, as on
+        // macOS 15.6, and the Mac says so with a desktop size.
+        let m = read_until(&mut s, &mut rx, &seen, |b| b[0] == 0x1d).await;
+        let word = |o: usize| u32::from_be_bytes(m[o..o + 4].try_into().unwrap());
+        let (pixels, points) = ((word(168), word(172)), (word(176), word(180)));
+        seen.lock().unwrap().display_request = Some((pixels, points));
+        let size = fbu(&[(0, 0, pixels.0 as u16, pixels.1 as u16, -223, Vec::new())]);
+        s.write_all(&tx.seal(&size)).await.unwrap();
+        read_until(&mut s, &mut rx, &seen, |b| is_request(b, 0)).await;
+    }
     seen.lock().unwrap().finished = true;
 }
 
@@ -549,10 +566,23 @@ async fn connect(
     Arc<Mutex<Seen>>,
     tokio::task::JoinHandle<()>,
 ) {
+    connect_with(password, pin, log, Seen::default()).await
+}
+
+async fn connect_with(
+    password: Option<&'static str>,
+    pin: Option<String>,
+    log: WriteLog,
+    seen: Seen,
+) -> (
+    Result<VncClient, VncError>,
+    Arc<Mutex<Seen>>,
+    tokio::task::JoinHandle<()>,
+) {
     // Generating the key is CPU work; keep it off the runtime's threads.
     tokio::task::spawn_blocking(host_key).await.unwrap();
     let (client, server) = tokio::io::duplex(1 << 20);
-    let seen = Arc::new(Mutex::new(Seen::default()));
+    let seen = Arc::new(Mutex::new(seen));
     let server_seen = seen.clone();
     let mac = tokio::spawn(serve(server, password.unwrap_or(PASSWORD), server_seen));
     let stream = Recorded { inner: client, log };
@@ -773,4 +803,87 @@ async fn a_type_33_session_end_to_end() {
     )
     .unwrap();
     assert_eq!(wire::clipboard_text(&inflated).as_deref(), Some("héllo"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_of_our_own_becomes_a_virtual_display() {
+    let (result, seen, mac) = connect_with(
+        Some(PASSWORD),
+        Some(host_key_fingerprint()),
+        WriteLog::default(),
+        Seen {
+            resize: true,
+            ..Seen::default()
+        },
+    )
+    .await;
+    let client = result.expect("connected");
+
+    // The session is told at once that it may ask for a size.
+    let first = client.recv_event().await.unwrap();
+    assert!(matches!(first, VncEvent::SetResolution(_)), "{first:?}");
+    match client.recv_event().await.unwrap() {
+        VncEvent::DesktopLayout(layout) => {
+            assert_eq!(layout.reason, 0);
+            assert_eq!((layout.screen.width, layout.screen.height), (WIDTH, HEIGHT));
+            assert_eq!(layout.screens.len(), 1);
+        }
+        other => panic!("expected a layout, got {other:?}"),
+    }
+
+    // Through the same session as the main test, so the fake Mac reaches the point
+    // where it takes a display request.
+    loop {
+        let e = tokio::time::timeout(std::time::Duration::from_secs(20), client.recv_event())
+            .await
+            .expect("stalled")
+            .unwrap();
+        if matches!(e, VncEvent::Text(_)) {
+            break;
+        }
+    }
+    client.input(X11Event::Refresh).await.unwrap();
+    client
+        .input(X11Event::PointerEvent(crate::remote::Pointer {
+            x: 1,
+            y: 1,
+            buttons: 0,
+        }))
+        .await
+        .unwrap();
+    client.input(X11Event::CopyText("x".into())).await.unwrap();
+    client
+        .input(X11Event::SetDesktopSize {
+            width: 900,
+            height: 500,
+            screens: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // The Mac's answer becomes the reply to our request.
+    let reply = loop {
+        let e = tokio::time::timeout(std::time::Duration::from_secs(20), client.recv_event())
+            .await
+            .expect("no reply to the resize")
+            .unwrap();
+        if let VncEvent::DesktopLayout(layout) = e {
+            break layout;
+        }
+    };
+    assert!(reply.is_reply_to_us());
+    assert_eq!(reply.status, crate::remote::ResizeStatus::Success);
+    assert_eq!((reply.screen.width, reply.screen.height), (900, 500));
+    assert_eq!(client.resolution().await, (900, 500));
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), mac)
+        .await
+        .expect("the fake Mac finished")
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.display_request, Some(((900, 500), (900, 500))));
+    assert!(
+        seen.finished,
+        "the Mac's new size was followed by a full request"
+    );
 }

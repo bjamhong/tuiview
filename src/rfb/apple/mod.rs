@@ -228,6 +228,8 @@ pub struct AppleState {
     pub logical: Option<(u16, u16)>,
     /// The framebuffer size, kept here for the pointer mapping.
     pub framebuffer: (u16, u16),
+    /// A virtual display of this size was asked for and has not arrived.
+    pub requested: Option<(u16, u16)>,
 }
 
 impl AppleState {
@@ -239,6 +241,7 @@ impl AppleState {
             rearmed_after_announce: false,
             logical: None,
             framebuffer,
+            requested: None,
         }
     }
 

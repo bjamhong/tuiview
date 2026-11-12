@@ -274,6 +274,9 @@ impl Menu {
                 ],
                 keys: format!("{p} m"),
             },
+            item("Zoom in (bigger)", format!("{p} +"), Command::Zoom(1)),
+            item("Zoom out (more room)", format!("{p} -"), Command::Zoom(-1)),
+            item("Actual size", format!("{p} 0"), Command::Zoom(0)),
             Entry::Blank,
             Entry::Section("Theme".into()),
             // No keys: two of anything is a choice rather than a cycle, and a click

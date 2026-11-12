@@ -70,6 +70,10 @@ pub enum Command {
     Theme(Theme),
     /// The prefix was pressed twice: send it through to the server.
     SendPrefix,
+    /// Make the remote desktop's interface bigger (1), smaller (-1), or its actual
+    /// size (0), by asking the server for a smaller or larger desktop and scaling it
+    /// to fit. Only does anything where the server can resize.
+    Zoom(i8),
 }
 
 /// The local lock-key state, as far as the terminal will say.
@@ -497,6 +501,10 @@ fn command_for(code: KeyCode) -> Option<Command> {
         // listed, so this is the one binding worth remembering -- which is why it is
         // the one the status line names.
         KeyCode::Char('p') => Command::Menu,
+        // Like Cmd-plus and Cmd-minus, which the terminal keeps for its own font.
+        KeyCode::Char('+') | KeyCode::Char('=') => Command::Zoom(1),
+        KeyCode::Char('-') | KeyCode::Char('_') => Command::Zoom(-1),
+        KeyCode::Char('0') => Command::Zoom(0),
         KeyCode::Left => Command::Pan(-1, 0),
         KeyCode::Right => Command::Pan(1, 0),
         KeyCode::Up => Command::Pan(0, -1),
@@ -752,6 +760,10 @@ mod tests {
         assert_eq!(command_for(KeyCode::Char('f')), Some(Command::FullRefresh));
         assert_eq!(command_for(KeyCode::Char('r')), Some(Command::Renegotiate));
         assert_eq!(command_for(KeyCode::Char('m')), Some(Command::CycleMode));
+        assert_eq!(command_for(KeyCode::Char('+')), Some(Command::Zoom(1)));
+        assert_eq!(command_for(KeyCode::Char('=')), Some(Command::Zoom(1)));
+        assert_eq!(command_for(KeyCode::Char('-')), Some(Command::Zoom(-1)));
+        assert_eq!(command_for(KeyCode::Char('0')), Some(Command::Zoom(0)));
         assert_eq!(command_for(KeyCode::Left), Some(Command::Pan(-1, 0)));
         assert_eq!(
             command_for(KeyCode::Char('v')),

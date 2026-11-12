@@ -88,6 +88,51 @@ pub const CLIENT_INIT_SHARED: u8 = 0xC1;
 /// The same without the shared bit.
 pub const CLIENT_INIT_EXCLUSIVE: u8 = 0xC0;
 
+/// What a Mac puts in front of its desktop name in ServerInit, when the viewer
+/// set the extension bit in ClientInit: `u16 0, u32 flags, 16 byte bitmap of the
+/// client message types it accepts`, then the name itself.
+///
+/// The layout is as Open Screen Sharing reads it
+/// (github.com/nekohasekai/open-screen-sharing, `internal/rfb/handshake.go`),
+/// from its reverse engineering of Apple's viewer; this is an independent
+/// implementation of that description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerExtension {
+    pub flags: u32,
+    pub accepts: [u8; 16],
+}
+
+#[allow(dead_code)] // The flags are documented here; only the bitmap is read so far.
+impl ServerExtension {
+    pub const OBSERVE_ONLY: u32 = 0x01;
+    pub const CONTROL_PRIVILEGE: u32 = 0x02;
+    pub const SESSION_SELECT: u32 = 0x04;
+    pub const CAPTURE_NOT_PERMITTED: u32 = 0x08;
+
+    /// Whether the Mac takes client messages of this type.
+    pub fn accepts(&self, message_type: u8) -> bool {
+        let index = message_type as usize / 8;
+        index < self.accepts.len() && self.accepts[index] & (0x80 >> (message_type % 8)) != 0
+    }
+
+    /// How many virtual displays the Mac will make for a viewer.
+    pub fn max_virtual_displays(&self) -> u32 {
+        self.flags >> 5
+    }
+}
+
+/// Split a Mac's ServerInit name into its extension, if it has one, and the name.
+pub fn split_server_name(raw: &[u8]) -> (Option<ServerExtension>, String) {
+    if raw.len() >= 22 && raw[0] == 0 && raw[1] == 0 {
+        let flags = u32::from_be_bytes(raw[2..6].try_into().expect("four"));
+        let mut accepts = [0u8; 16];
+        accepts.copy_from_slice(&raw[6..22]);
+        let name = String::from_utf8_lossy(&raw[22..]).into_owned();
+        return (Some(ServerExtension { flags, accepts }), name);
+    }
+    (None, String::from_utf8_lossy(raw).into_owned())
+}
+
 /// MiscStatus commands.
 pub mod misc {
     pub const CLIPBOARD_CHANGED: u16 = 2;
@@ -243,6 +288,72 @@ pub fn auto_framebuffer_update(rect: Rect) -> [u8; 16] {
     out[10..12].copy_from_slice(&rect.y.to_be_bytes());
     out[12..14].copy_from_slice(&rect.width.to_be_bytes());
     out[14..16].copy_from_slice(&rect.height.to_be_bytes());
+    out
+}
+
+/// SetDisplayConfiguration (0x1d): ask the Mac for one virtual display of
+/// `width` x `height` points at `density` (1, or 2 for HiDPI), with room to grow
+/// to `max` pixels.
+///
+/// The layout is the one Open Screen Sharing reads off Apple's viewer
+/// (github.com/nekohasekai/open-screen-sharing, `internal/rfb/messages.go`) and
+/// DeskVNC's `set_display_configuration`; written here from that description.
+/// Header `u8 0x1d, u8 0, u16 body_len`; body `u16 1` (version), `u16 1`
+/// (displays), `u32 0`; then a 156 byte descriptor: `u16 len`, 120 zero bytes,
+/// `u32 flags` (bit 0: dynamic resolution), `u32 4`, `f32` width and height in
+/// millimetres, `u32` maximum pixel width and height, `u16 0, u16 0` (current and
+/// preferred mode), `u32 7`, `u16 1` (modes); and one 28 byte mode: `u32` pixel
+/// width and height, `u32` width and height in points, `f64` refresh rate, `u32`
+/// HDR.
+pub fn set_display_configuration(
+    width: u16,
+    height: u16,
+    density: u8,
+    max: (u32, u32),
+    dynamic: bool,
+) -> Vec<u8> {
+    let density = density.clamp(1, 2) as u32;
+    let (pw, ph) = (width as u32 * density, height as u32 * density);
+    let mm = |points: u16| (points as f32 / 132.0 * 25.4).to_bits();
+    let mut d = Vec::with_capacity(156 + 28);
+    d.extend_from_slice(&((156 + 28) as u16).to_be_bytes());
+    d.resize(0x7a, 0);
+    d.extend_from_slice(&(dynamic as u32).to_be_bytes());
+    d.extend_from_slice(&4u32.to_be_bytes());
+    d.extend_from_slice(&mm(width).to_be_bytes());
+    d.extend_from_slice(&mm(height).to_be_bytes());
+    d.extend_from_slice(&max.0.max(pw).to_be_bytes());
+    d.extend_from_slice(&max.1.max(ph).to_be_bytes());
+    d.extend_from_slice(&0u16.to_be_bytes());
+    d.extend_from_slice(&0u16.to_be_bytes());
+    d.extend_from_slice(&7u32.to_be_bytes());
+    d.extend_from_slice(&1u16.to_be_bytes());
+    debug_assert_eq!(d.len(), 156);
+    d.extend_from_slice(&pw.to_be_bytes());
+    d.extend_from_slice(&ph.to_be_bytes());
+    d.extend_from_slice(&(width as u32).to_be_bytes());
+    d.extend_from_slice(&(height as u32).to_be_bytes());
+    d.extend_from_slice(&60.0f64.to_be_bytes());
+    d.extend_from_slice(&0u32.to_be_bytes());
+    let mut body = Vec::with_capacity(8 + d.len());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&d);
+    let mut out = vec![0x1d, 0];
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// SetDisplay (0x0d): show only display `id`, or every display with 0. Layout as
+/// Open Screen Sharing describes it: `u8 0x0d, u8 (id == 0), u16 0, u32 id`. Not
+/// sent yet: on macOS 15.6 a virtual display replaces the main one, so there is
+/// only ever one to show.
+#[allow(dead_code)]
+pub fn select_display(id: u32) -> [u8; 8] {
+    let mut out = [0x0d, (id == 0) as u8, 0, 0, 0, 0, 0, 0];
+    out[4..].copy_from_slice(&id.to_be_bytes());
     out
 }
 
@@ -678,6 +789,26 @@ mod tests {
     use super::*;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
+
+    #[test]
+    fn a_macs_name_carries_its_flags_and_accepted_messages() {
+        let mut raw = vec![0, 0];
+        raw.extend_from_slice(&((2u32 << 5) | 0x02 | 0x10).to_be_bytes());
+        let mut accepts = [0u8; 16];
+        accepts[0x1d / 8] |= 0x80 >> (0x1d % 8);
+        accepts[0x0d / 8] |= 0x80 >> (0x0d % 8);
+        raw.extend_from_slice(&accepts);
+        raw.extend_from_slice("Office Mac mini".as_bytes());
+        let (ext, name) = split_server_name(&raw);
+        let ext = ext.unwrap();
+        assert_eq!(name, "Office Mac mini");
+        assert_eq!(ext.max_virtual_displays(), 2);
+        assert!(ext.accepts(0x1d) && ext.accepts(0x0d) && !ext.accepts(0x1c));
+        assert_ne!(ext.flags & ServerExtension::CONTROL_PRIVILEGE, 0);
+        // An ordinary name is left alone.
+        assert_eq!(split_server_name(b"desk").1, "desk");
+        assert!(split_server_name(b"desk").0.is_none());
+    }
 
     #[test]
     fn capability_bitmap_is_msb_first() {

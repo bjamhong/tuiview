@@ -250,6 +250,9 @@ struct Session<B: Backend> {
     server_name: String,
 
     mode: ScaleMode,
+    /// How big the remote interface looks, in percent. The size asked of the server
+    /// is the terminal's divided by this, and the result is scaled to fit.
+    zoom: u16,
     pan: (u32, u32),
     remote: (u16, u16),
     screens: Vec<ScreenInfo>,
@@ -370,6 +373,7 @@ impl<B: Backend> Session<B> {
             input: InputMapper::new(args.prefix_char(), caps.kitty_keyboard, caps.pixel_mouse),
             server_name,
             mode: args.scale,
+            zoom: args.zoom,
             pan: (0, 0),
             remote,
             screens: Vec::new(),
@@ -695,10 +699,50 @@ impl<B: Backend> Session<B> {
     /// round trip.
     fn target_size(&self) -> (u16, u16) {
         let (w, h) = self.metrics.image_area();
-        (
-            (w.min(u32::from(u16::MAX)) as u16) & !1,
-            (h.min(u32::from(u16::MAX)) as u16) & !1,
-        )
+        let zoom = u32::from(self.zoom.max(1));
+        let scaled = |v: u32| ((v * 100 / zoom).clamp(2, u32::from(u16::MAX)) as u16) & !1;
+        (scaled(w), scaled(h))
+    }
+
+    /// The mode the picture is laid out in. Native at any zoom but 100% asks for a
+    /// desktop of another size than the terminal's on purpose, so it is fitted.
+    fn layout_mode(&self) -> ScaleMode {
+        if self.mode == ScaleMode::Native && self.zoom != 100 {
+            ScaleMode::Fit
+        } else {
+            self.mode
+        }
+    }
+
+    /// Step the zoom along the levels a browser offers.
+    async fn zoom(&mut self, step: i8) -> Result<()> {
+        const LEVELS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+        let next = match step {
+            0 => 100,
+            s if s > 0 => LEVELS
+                .iter()
+                .copied()
+                .find(|&l| l > self.zoom)
+                .unwrap_or(self.zoom),
+            _ => LEVELS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&l| l < self.zoom)
+                .unwrap_or(self.zoom),
+        };
+        if matches!(self.resize, Resize::Unsupported | Resize::Refused(_)) {
+            self.set_note("zoom needs a server that can resize; this one cannot".into());
+            return Ok(());
+        }
+        self.zoom = next;
+        self.mode = ScaleMode::Native;
+        self.pan = (0, 0);
+        self.requested_size = None;
+        self.request_native_size(true).await?;
+        self.relayout();
+        self.set_note(format!("zoom {next}%"));
+        Ok(())
     }
 
     /// Ask the server to match the terminal exactly.
@@ -925,6 +969,7 @@ impl<B: Backend> Session<B> {
                 self.set_note("renegotiating the remote size".into());
             }
             Command::CycleMode => self.set_mode(self.mode.next()).await?,
+            Command::Zoom(step) => self.zoom(step).await?,
             Command::Mode(mode) => self.set_mode(mode).await?,
             Command::Pan(dx, dy) => {
                 let layout = *self.renderer.layout();
@@ -1367,7 +1412,7 @@ impl<B: Backend> Session<B> {
     fn relayout(&mut self) {
         let layout = Layout::compute(
             &self.metrics,
-            self.mode,
+            self.layout_mode(),
             u32::from(self.remote.0),
             u32::from(self.remote.1),
             self.pan,

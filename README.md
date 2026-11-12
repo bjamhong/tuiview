@@ -58,8 +58,26 @@ unencrypted. Neither is the classic VNC password, which macOS only offers when
   `~/.config/tuiview/known_hosts`, only after a login with that key has succeeded.
   A different key later stops the connection.
 * **Your password**, in the login keychain if you agree when asked, never in a file.
-  `--no-keychain` neither reads nor offers to save one. `--password-file` and
-  `VNC_PASSWORD` still work.
+  tuiview reaches the keychain through Apple's `/usr/bin/security`, so macOS asks
+  once whether that tool may read the entry, and not again after each rebuild of
+  tuiview. `--no-keychain` neither reads nor offers to save one. `--password-file`
+  and `VNC_PASSWORD` still work.
+
+### Fitting the Mac to the pane
+
+In the default `--scale native`, tuiview asks the Mac for a virtual display exactly
+the size of the pane, so one Mac pixel is one pane pixel, and asks again when the pane
+is resized. macOS 15.6 replaces its main display with the virtual one for as long as
+any viewer is connected: windows move onto it, and every viewer sees that size. When
+the last viewer disconnects the Mac goes back to its own display. `--scale fit` leaves
+the Mac's display alone and scales it into the pane instead.
+
+Zoom changes how big the Mac's interface looks, the way Cmd-plus and Cmd-minus do in a
+browser: `Ctrl+A` then `+` makes it bigger, `-` makes it smaller for more room, and
+`0` goes back to actual size (or start with `--zoom 125`). Zooming out asks for a
+desktop larger than the pane and shrinks it to fit; zooming in asks for a smaller one
+and enlarges it, which is softer. Zoom works with any server that can resize, not
+only Macs.
 
 ### Usage
 
@@ -75,8 +93,6 @@ tuiview mac@mini --view-only           # look, don't touch
 
 ### Limits
 
-* A Mac does not resize its desktop to the pane, so tuiview scales its screen to fit
-  (the "server cannot resize; scaling instead" note says so).
 * Standard screen sharing only. High Performance mode, Apple's video stream with
   virtual displays, is not implemented.
 * The clipboard carries text.
@@ -90,9 +106,10 @@ tuiview mac@mini --view-only           # look, don't touch
   vectors, and the record layer against known answers (DeskVNC's tests, ported).
 * Whole sessions against a fake Mac written from the server's side of the protocol:
   login, host key pinning, wrong passwords, the encrypted session, a rekey inside it,
-  zlib rectangles, Apple's cursor and the clipboard both ways
-  (`src/rfb/apple/fake_mac.rs`).
-* A real Mac on macOS 15.6, up to the host key prompt.
+  zlib rectangles, Apple's cursor, the clipboard both ways, and a virtual display
+  request (`src/rfb/apple/fake_mac.rs`).
+* A real Mac on macOS 15.6: login, the picture at Fit, and a virtual display request
+  that replaced its main display with one of the size asked for.
 
 ## Building
 

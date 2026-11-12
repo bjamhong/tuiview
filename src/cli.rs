@@ -60,6 +60,13 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=9))]
     pub compression: Option<u8>,
 
+    /// How big the remote interface looks, as a percentage, where the server can
+    /// resize to the terminal (`--scale native`): above 100 asks for a smaller
+    /// desktop and enlarges it, below 100 a larger one shrunk to fit, for more room.
+    /// `Ctrl+A` then `+`, `-` or `0` changes it while connected.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(25..=400), value_name = "PERCENT")]
+    pub zoom: u16,
+
     /// Target frame rate. Frames are dropped rather than queued when the
     /// terminal cannot keep up.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]

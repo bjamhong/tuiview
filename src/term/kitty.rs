@@ -434,7 +434,10 @@ mod tests {
         ];
         assert!(layers.windows(2).all(|w| w[0] < w[1]), "{layers:?}");
         // Below the text, and above the cell background (which starts at -2^30).
-        assert!(layers.iter().all(|z| (-1_073_741_824..0).contains(z)), "{layers:?}");
+        assert!(
+            layers.iter().all(|z| (-1_073_741_824..0).contains(z)),
+            "{layers:?}"
+        );
     }
     use flate2::read::ZlibDecoder;
     use std::io::Read;
