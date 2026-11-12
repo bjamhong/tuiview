@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn the_popup_carries_its_own_backdrop() {
-        // Tiles sit at z=-1: below the text but above the cell background, so no SGR
+        // Tiles sit below the text but above the cell background, so no SGR
         // fill is ever seen behind the glyphs. The backdrop has to be an image of our
         // own, outranking every tile id -- and the menu's, so a note that arrives with
         // the menu open is not drawn underneath it.
@@ -404,8 +404,8 @@ mod tests {
         );
         const { assert!(kitty::TOAST_IMAGE_ID > kitty::MENU_HIGHLIGHT_IMAGE_ID) };
         assert!(
-            text.contains("z=-1"),
-            "the backdrop shares the tiles' z-index; above it would cover the message"
+            text.contains(&format!("z={}", kitty::z_for(kitty::TOAST_IMAGE_ID))),
+            "the popup sits on its own layer, above the menu and below the text"
         );
         assert!(
             text.contains(&bg(ink().paper)) && text.contains(&fg(ink().ink)),

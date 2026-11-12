@@ -6,7 +6,7 @@
 //! `paint` writes that out, so the widgets do the padding, alignment and styling
 //! without reaching a single cell they were not given.
 //!
-//! Text is legible over the image because placements use `z=-1`, which puts them
+//! Text is legible over the image because placements use a negative `z`, which puts them
 //! below text and above the cell background.
 
 pub mod chrome;

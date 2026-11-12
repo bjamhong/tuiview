@@ -26,9 +26,11 @@
 //! * `q=2` suppresses both success and error replies. Without it the terminal
 //!   would answer every tile and we would have to drain those answers out of
 //!   the input stream.
-//! * `z=-1` puts the image below text but above the cell background, so the
-//!   status line and the command menu stay legible on top of the remote screen.
-//!   At the default `z=0` the image would cover them.
+//! * A negative `z` puts the image below text but above the cell background, so
+//!   the status line and the command menu stay legible on top of the remote
+//!   screen. At the default `z=0` the image would cover them. Each kind of image
+//!   has a layer of its own, from [`z_for`]: tiles lowest, then the overlays,
+//!   then the pointer.
 //!
 //! Animation frames (`a=f`) are deliberately unused: they exist for
 //! terminal-paced playback of frames known ahead of time, and Ghostty does not
@@ -89,6 +91,28 @@ pub const TOAST_IMAGE_ID: u32 = MENU_HIGHLIGHT_IMAGE_ID + 1;
 /// menu, whose items are clicked with it. Blended into the tiles, as it used to be, it
 /// went under the menu's backdrop and could not be seen while the menu was open.
 pub const CURSOR_IMAGE_ID: u32 = TOAST_IMAGE_ID + 1;
+
+/// The layer an image sits on: below the text and above the cell background
+/// (any negative `z` above -1,073,741,824), ordered tiles, overlay backdrop,
+/// menu highlight, notification, pointer.
+///
+/// The ids already rank them, and the protocol says that at equal `z` the higher
+/// id is drawn on top, which Ghostty does. Rex draws the most recent placement on
+/// top instead, so every tile the remote screen updated while the menu was open
+/// came out over the menu's backdrop in blocks. Distinct layers make the order
+/// hold whichever rule a terminal follows.
+pub fn z_for(id: u32) -> i32 {
+    match id {
+        CURSOR_IMAGE_ID => -1,
+        TOAST_IMAGE_ID => -2,
+        MENU_HIGHLIGHT_IMAGE_ID => -3,
+        OVERLAY_IMAGE_ID => -4,
+        _ => TILE_Z,
+    }
+}
+
+/// The tiles' layer, below every overlay.
+pub const TILE_Z: i32 = -5;
 
 /// Where a tile goes and how big it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +186,11 @@ impl KittyEncoder {
         let first = chunks.next().unwrap_or(b"");
         let mut remaining = bytes.len().saturating_sub(first.len());
 
-        out.extend_from_slice(b"\x1b_Ga=T,q=2,C=1,z=-1,f=24,i=");
-        let _ = write!(out, "{id},p={PLACEMENT_ID},s={w},v={h}");
+        let _ = write!(
+            out,
+            "\x1b_Ga=T,q=2,C=1,z={},f=24,i={id},p={PLACEMENT_ID},s={w},v={h}",
+            z_for(id)
+        );
         if *compress {
             out.extend_from_slice(b",o=z");
         }
@@ -209,7 +236,8 @@ impl KittyEncoder {
         BASE64.encode_string(name.as_bytes(), &mut self.b64);
         let _ = write!(
             out,
-            "\x1b_Ga=T,q=2,C=1,z=-1,f=24,t=s,i={id},p={PLACEMENT_ID},s={w},v={h};"
+            "\x1b_Ga=T,q=2,C=1,z={},f=24,t=s,i={id},p={PLACEMENT_ID},s={w},v={h};",
+            z_for(id)
         );
         out.extend_from_slice(self.b64.as_bytes());
         out.extend_from_slice(b"\x1b\\");
@@ -270,8 +298,10 @@ pub fn place_rgba(out: &mut Vec<u8>, id: u32, at: At, w: u32, h: u32, rgba: &[u8
 
     let _ = write!(
         out,
-        "\x1b_Ga=T,q=2,C=1,z=-1,f=32,i={id},p={PLACEMENT_ID},s={w},v={h},X={},Y={}",
-        at.x, at.y
+        "\x1b_Ga=T,q=2,C=1,z={},f=32,i={id},p={PLACEMENT_ID},s={w},v={h},X={},Y={}",
+        z_for(id),
+        at.x,
+        at.y
     );
     if remaining > 0 {
         out.extend_from_slice(b",m=1");
@@ -294,8 +324,10 @@ pub fn place_existing_at(out: &mut Vec<u8>, id: u32, at: At) {
     let _ = write!(out, "\x1b[{};{}H", at.row as u32 + 1, at.col as u32 + 1);
     let _ = write!(
         out,
-        "\x1b_Ga=p,q=2,C=1,z=-1,i={id},p={PLACEMENT_ID},X={},Y={}\x1b\\",
-        at.x, at.y
+        "\x1b_Ga=p,q=2,C=1,z={},i={id},p={PLACEMENT_ID},X={},Y={}\x1b\\",
+        z_for(id),
+        at.x,
+        at.y
     );
 }
 
@@ -323,15 +355,19 @@ pub fn hide_image(out: &mut Vec<u8>, id: u32) {
 pub fn place_existing(out: &mut Vec<u8>, id: u32, col: u16, row: u16) {
     release_placement(out, id);
     let _ = write!(out, "\x1b[{};{}H", row as u32 + 1, col as u32 + 1);
-    let _ = write!(out, "\x1b_Ga=p,q=2,C=1,z=-1,i={id},p={PLACEMENT_ID}\x1b\\");
+    let _ = write!(
+        out,
+        "\x1b_Ga=p,q=2,C=1,z={},i={id},p={PLACEMENT_ID}\x1b\\",
+        z_for(id)
+    );
 }
 
-/// Fill a block of cells with one colour, as an image at the tiles' own z-index.
+/// Fill a block of cells with one colour, as an image on an overlay layer.
 ///
 /// An overlay cannot be given a background with SGR: the remote screen is
 /// composited above the cell background, so a colour set there is never seen and
-/// only the glyphs come out on top. An image of our own, at the same `z=-1` but a
-/// higher id than any tile, is drawn over them instead -- and the text still lands
+/// only the glyphs come out on top. An image of our own, on a layer above the
+/// tiles' (see [`z_for`]), is drawn over them instead -- and the text still lands
 /// on top of that.
 ///
 /// The source is two pixels square, stretched across the block with `c`/`r`, so
@@ -359,7 +395,8 @@ pub fn place_solid(
     let _ = write!(out, "\x1b[{row};{col}H");
     let _ = write!(
         out,
-        "\x1b_Ga=T,q=2,C=1,z=-1,f=24,i={id},p={PLACEMENT_ID},s=2,v=2,c={cols},r={rows};"
+        "\x1b_Ga=T,q=2,C=1,z={},f=24,i={id},p={PLACEMENT_ID},s=2,v=2,c={cols},r={rows};",
+        z_for(id)
     );
     out.extend_from_slice(b64.as_bytes());
     out.extend_from_slice(b"\x1b\\");
@@ -383,6 +420,22 @@ pub fn end_sync(out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_of_image_has_its_own_layer_below_the_text() {
+        // Ordered by z, not only by id: Rex draws the newest placement on top at equal
+        // z, which put tiles updated while the menu was open over its backdrop.
+        let layers = [
+            z_for(IMAGE_ID_BASE),
+            z_for(OVERLAY_IMAGE_ID),
+            z_for(MENU_HIGHLIGHT_IMAGE_ID),
+            z_for(TOAST_IMAGE_ID),
+            z_for(CURSOR_IMAGE_ID),
+        ];
+        assert!(layers.windows(2).all(|w| w[0] < w[1]), "{layers:?}");
+        // Below the text, and above the cell background (which starts at -2^30).
+        assert!(layers.iter().all(|z| (-1_073_741_824..0).contains(z)), "{layers:?}");
+    }
     use flate2::read::ZlibDecoder;
     use std::io::Read;
 
@@ -442,7 +495,7 @@ mod tests {
         assert!(keys.contains("C=1"), "{keys}");
         assert!(keys.contains("q=2"), "{keys}");
         // Below text, so overlays remain readable over the remote screen.
-        assert!(keys.contains("z=-1"), "{keys}");
+        assert!(keys.contains(&format!("z={TILE_Z}")), "{keys}");
         assert!(keys.contains("s=4,v=1"), "{keys}");
         assert!(
             !keys.contains("m="),

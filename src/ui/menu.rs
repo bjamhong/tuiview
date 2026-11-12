@@ -31,7 +31,7 @@ use crate::term::{Metrics, kitty};
 // Alacritty.
 //
 // Where the protocol does work the cell colour is invisible. Tiles are placed at
-// `z=-1` (see `term::kitty`): below the text, but *above* the cell background, so
+// a negative `z` (see `term::kitty`): below the text, but *above* the cell background, so
 // a colour set there is painted under the remote screen and only the glyphs come
 // out on top -- dark text adrift on the wallpaper. Probing Ghostty settled it:
 // reverse video, an explicit `48;` pair and the basic pairs were every one of them
@@ -693,9 +693,9 @@ mod tests {
 
     #[test]
     fn menu_carries_its_own_background() {
-        // Tiles sit at z=-1: below the text, but above the cell background, so no
-        // SGR fill can be seen behind the glyphs. The backdrop has to be an image
-        // of our own, outranking every tile id so it is composited over them.
+        // Tiles sit below the text, but above the cell background, so no SGR fill
+        // can be seen behind the glyphs. The backdrop has to be an image of our own,
+        // on a layer above the tiles' so it is composited over them.
         let menu = Menu::new('a');
         let mut out = Vec::new();
         draw_menu(&menu, &mut out, &metrics(100, 40), state());
@@ -705,8 +705,8 @@ mod tests {
             "the menu must place a backdrop image, not colour its cells"
         );
         assert!(
-            text.contains("z=-1"),
-            "the backdrop shares the tiles' z-index; above it would cover the text"
+            text.contains(&format!("z={}", kitty::z_for(kitty::OVERLAY_IMAGE_ID))),
+            "the backdrop sits on its own layer above the tiles and below the text"
         );
         assert!(
             text.contains(&bg(state().theme.palette().paper)),

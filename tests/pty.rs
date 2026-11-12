@@ -102,7 +102,10 @@ fn renders_frames_and_restores_the_terminal() {
         contains(&frames, b"\x1b[?2026h"),
         "frames are not synchronised"
     );
-    assert!(contains(&frames, b"z=-1"), "images must sit below text");
+    assert!(
+        contains(&frames, b",z=-5,"),
+        "tiles must sit below text, under the overlays"
+    );
     assert!(contains(&frames, b"o=z"), "payload should be compressed");
     assert!(
         contains(&frames, b"C=1"),
