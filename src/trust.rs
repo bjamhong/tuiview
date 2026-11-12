@@ -113,24 +113,98 @@ pub fn keychain_account(user: &str, addr: &str) -> String {
     format!("{user}@{addr}")
 }
 
+/// Apple's keychain tool. tuiview reaches the keychain through it rather than the
+/// Security framework because macOS ties an item's access list to the exact program:
+/// an unsigned build is a new program every time it is rebuilt, so every update of
+/// tuiview asked again. `security` is signed by Apple and stays the same program,
+/// so once allowed it stays allowed.
+#[cfg(target_os = "macos")]
+const SECURITY: &str = "/usr/bin/security";
+
 #[cfg(target_os = "macos")]
 pub fn keychain_get(user: &str, addr: &str) -> Option<String> {
-    let bytes = security_framework::passwords::get_generic_password(
-        KEYCHAIN_SERVICE,
-        &keychain_account(user, addr),
-    )
-    .ok()?;
-    String::from_utf8(bytes).ok()
+    use std::process::Stdio;
+    // `-g` rather than `-w`: `-w` prints a password with any non-ASCII byte as bare
+    // hex, which a password that happens to be hex digits cannot be told apart from.
+    let out = Command::new(SECURITY)
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a"])
+        .arg(keychain_account(user, addr))
+        .arg("-g")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_password_line(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// The password from `security find-generic-password -g`'s `password:` line: either
+/// `"text"` for printable ASCII, or `0x<hex>  "<escaped>"` for anything else.
+fn parse_password_line(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix("password: "))?;
+    if let Some(hex) = line.strip_prefix("0x") {
+        let hex = hex.split_whitespace().next()?;
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        return String::from_utf8(bytes).ok();
+    }
+    // Printable passwords come between quotes, with nothing inside escaped.
+    line.strip_prefix('"')?
+        .strip_suffix('"')
+        .map(str::to_string)
+}
+
+/// Quote a word for `security -i`, which splits its input the way a shell does.
+fn security_quote(word: &str) -> String {
+    format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(target_os = "macos")]
 pub fn keychain_set(user: &str, addr: &str, password: &str) -> Result<()> {
-    security_framework::passwords::set_generic_password(
-        KEYCHAIN_SERVICE,
-        &keychain_account(user, addr),
-        password.as_bytes(),
-    )
-    .context("saving the password to the keychain")
+    use std::io::Write;
+    use std::process::Stdio;
+    anyhow::ensure!(
+        !password.contains(['\n', '\r']),
+        "a password with a line break cannot be kept in the keychain this way"
+    );
+    let account = keychain_account(user, addr);
+    // Fed through stdin to `security -i` so the password never appears in a process
+    // listing, as `-w password` on the command line would. `-T` lets `security`
+    // itself read the item without asking.
+    let command = format!(
+        "add-generic-password -U -s {} -a {} -l {} -T {SECURITY} -w {}\n",
+        security_quote(KEYCHAIN_SERVICE),
+        security_quote(&account),
+        security_quote(&format!("tuiview: {account}")),
+        security_quote(password),
+    );
+    let mut child = Command::new(SECURITY)
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting /usr/bin/security")?;
+    child
+        .stdin
+        .take()
+        .context("no stdin for /usr/bin/security")?
+        .write_all(command.as_bytes())
+        .context("talking to /usr/bin/security")?;
+    let out = child
+        .wait_with_output()
+        .context("waiting for /usr/bin/security")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "saving the password to the keychain failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -245,6 +319,46 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keychain_passwords_parse_in_both_of_security_s_forms() {
+        assert_eq!(
+            parse_password_line("password: \"ca\"fe 12\"\n").as_deref(),
+            Some("ca\"fe 12")
+        );
+        let hex =
+            "password: 0x70C3A4737377C3B6726420C3A9  \"p\\303\\244ssw\\303\\266rd \\303\\251\"";
+        assert_eq!(parse_password_line(hex).as_deref(), Some("pässwörd é"));
+        // A printable password made of hex digits stays text.
+        assert_eq!(
+            parse_password_line("password: \"cafe1234\"").as_deref(),
+            Some("cafe1234")
+        );
+        assert_eq!(parse_password_line("keychain: \"x\""), None);
+        assert_eq!(security_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    /// Against the real keychain, with an item of its own that it removes again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "touches the login keychain; run with --ignored"]
+    fn keychain_round_trip() {
+        let user = "tuiview-selftest";
+        let addr = "probe:1";
+        for pw in [
+            "plain",
+            "with \"quotes\" and \\ backslash",
+            "pässwörd é",
+            "cafe1234",
+        ] {
+            keychain_set(user, addr, pw).unwrap();
+            assert_eq!(keychain_get(user, addr).as_deref(), Some(pw));
+        }
+        let _ = Command::new(SECURITY)
+            .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a"])
+            .arg(keychain_account(user, addr))
+            .output();
     }
 
     #[test]
