@@ -147,6 +147,7 @@ pub fn modifier_keysym(m: ModifierKeyCode) -> u32 {
 /// in which case they have to be inferred from each event's modifier set.
 pub mod bitmask {
     use super::sym;
+    use crossterm::event::KeyModifiers;
 
     pub const SHIFT: u32 = sym::SHIFT_L;
     pub const CONTROL: u32 = sym::CONTROL_L;
@@ -154,6 +155,21 @@ pub mod bitmask {
     pub const SUPER: u32 = sym::SUPER_L;
     pub const HYPER: u32 = sym::HYPER_L;
     pub const META: u32 = sym::META_L;
+
+    /// Each modifier a bitmask can name: the keysym to press for it, and the two keys
+    /// that already stand for it when held.
+    pub const ALL: [(KeyModifiers, u32, [u32; 2]); 6] = [
+        (KeyModifiers::SHIFT, SHIFT, [sym::SHIFT_L, sym::SHIFT_R]),
+        (
+            KeyModifiers::CONTROL,
+            CONTROL,
+            [sym::CONTROL_L, sym::CONTROL_R],
+        ),
+        (KeyModifiers::ALT, ALT, [sym::ALT_L, sym::ALT_R]),
+        (KeyModifiers::SUPER, SUPER, [sym::SUPER_L, sym::SUPER_R]),
+        (KeyModifiers::HYPER, HYPER, [sym::HYPER_L, sym::HYPER_R]),
+        (KeyModifiers::META, META, [sym::META_L, sym::META_R]),
+    ];
 }
 
 #[cfg(test)]
