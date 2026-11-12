@@ -43,11 +43,21 @@ impl FrameWriter {
                 let stdout = io::stdout();
                 let mut out = stdout.lock();
                 while let Ok(mut buf) = frame_rx.recv() {
+                    let started = std::time::Instant::now();
                     // A broken pipe means the terminal is gone; the session
                     // loop will notice through its own channels.
                     if out.write_all(&buf).is_err() || out.flush().is_err() {
                         break;
                     }
+                    // How long the terminal took to take it: the pty only drains as
+                    // fast as the terminal parses, so this is the terminal's speed.
+                    crate::stats::record(
+                        "write",
+                        serde_json::json!({
+                            "bytes": buf.len(),
+                            "us": crate::stats::micros(started.elapsed()),
+                        }),
+                    );
                     buf.clear();
                     let _ = back_tx.try_send(buf);
                 }

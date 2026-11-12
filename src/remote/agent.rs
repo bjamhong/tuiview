@@ -141,11 +141,53 @@ impl Drop for AgentStream {
     }
 }
 
+/// What the agent said about the frame that follows (an INFO message).
+#[derive(Debug, Clone, PartialEq)]
+struct FrameInfo {
+    /// From the screen's update to the encoder, on the Mac.
+    waited_us: u32,
+    encode_us: u32,
+    /// macOS's scale factor for the display.
+    scale: f64,
+    /// What macOS said changed, as x, y, width, height.
+    rects: Vec<[u16; 4]>,
+}
+
+impl FrameInfo {
+    fn parse(body: &[u8]) -> Option<Self> {
+        let u16_at = |at: usize| -> Option<u16> {
+            Some(u16::from_be_bytes(body.get(at..at + 2)?.try_into().ok()?))
+        };
+        let u32_at = |at: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?))
+        };
+        let count = usize::from(u16_at(18)?);
+        let rects = (0..count)
+            .map(|i| {
+                let at = 20 + i * 8;
+                Some([
+                    u16_at(at)?,
+                    u16_at(at + 2)?,
+                    u16_at(at + 4)?,
+                    u16_at(at + 6)?,
+                ])
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            waited_us: u32_at(8)?,
+            encode_us: u32_at(12)?,
+            scale: f64::from(u16_at(16)?) / 100.0,
+            rects,
+        })
+    }
+}
+
 /// Read framed messages until the stream ends, decoding the video.
 fn read_stream(stdout: &mut impl Read, tx: &tokio::sync::mpsc::Sender<AgentEvent>) -> Result<()> {
     let mut decoder = H264Decoder::new();
     let mut header = [0u8; 5];
     let mut body = Vec::new();
+    let mut info: Option<FrameInfo> = None;
     loop {
         if stdout.read_exact(&mut header).is_err() {
             return Ok(());
@@ -162,8 +204,19 @@ fn read_stream(stdout: &mut impl Read, tx: &tokio::sync::mpsc::Sender<AgentEvent
                 let h = u32::from_be_bytes(body[4..8].try_into().unwrap());
                 Some(AgentEvent::Format(w, h))
             }
-            2 if body.len() >= 9 => decoder.decode(&body[9..])?.map(AgentEvent::Frame),
+            2 if body.len() >= 9 => {
+                let started = std::time::Instant::now();
+                let frame = decoder.decode(&body[9..])?;
+                if crate::stats::enabled() {
+                    record_frame(&body, info.take(), started.elapsed(), frame.is_some());
+                }
+                frame.map(AgentEvent::Frame)
+            }
             3 if !body.is_empty() => Some(AgentEvent::Locked(body[0] == 1)),
+            4 => {
+                info = FrameInfo::parse(&body);
+                None
+            }
             _ => None,
         };
         if let Some(event) = event
@@ -172,6 +225,31 @@ fn read_stream(stdout: &mut impl Read, tx: &tokio::sync::mpsc::Sender<AgentEvent
             return Ok(());
         }
     }
+}
+
+/// An `agent_frame` stats record, for the VIDEO message `body`.
+fn record_frame(body: &[u8], info: Option<FrameInfo>, decode: std::time::Duration, decoded: bool) {
+    let captured = u64::from_be_bytes(body[1..9].try_into().unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(crate::stats::micros)
+        .unwrap_or(0);
+    let mut fields = serde_json::json!({
+        "bytes": body.len() - 9,
+        "key": body[0] & 1 == 1,
+        "decode_us": crate::stats::micros(decode),
+        "decoded": decoded,
+        // From capture on the Mac to decoded here. Two clocks, so only as good as
+        // their agreement.
+        "age_us": now.saturating_sub(captured),
+    });
+    if let Some(info) = info {
+        fields["waited_us"] = info.waited_us.into();
+        fields["encode_us"] = info.encode_us.into();
+        fields["scale"] = info.scale.into();
+        fields["rects"] = serde_json::to_value(&info.rects).unwrap_or_default();
+    }
+    crate::stats::record("agent_frame", fields);
 }
 
 // --- VideoToolbox -------------------------------------------------------------------
@@ -564,5 +642,29 @@ mod tests {
             nals,
             vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]
         );
+    }
+
+    #[test]
+    fn an_info_message_gives_times_scale_and_changed_rectangles() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1_700_000_000_000_000u64.to_be_bytes());
+        body.extend_from_slice(&1_500u32.to_be_bytes());
+        body.extend_from_slice(&2_250u32.to_be_bytes());
+        body.extend_from_slice(&200u16.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        for v in [10u16, 20, 30, 40, 0, 0, 824, 1040] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            FrameInfo::parse(&body),
+            Some(FrameInfo {
+                waited_us: 1_500,
+                encode_us: 2_250,
+                scale: 2.0,
+                rects: vec![[10, 20, 30, 40], [0, 0, 824, 1040]],
+            })
+        );
+        // A message cut short is not misread.
+        assert_eq!(FrameInfo::parse(&body[..body.len() - 1]), None);
     }
 }

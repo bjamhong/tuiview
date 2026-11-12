@@ -9,6 +9,7 @@ mod remote;
 mod render;
 mod rfb;
 mod session;
+mod stats;
 mod term;
 mod trust;
 mod ui;
@@ -24,6 +25,16 @@ use term::{Metrics, TerminalGuard, caps};
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
     init_logging(&args);
+    if let Some(path) = &args.stats
+        && let Err(err) = stats::open(path)
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "tuiview: cannot write stats to {}: {err}",
+            path.display()
+        );
+        return std::process::ExitCode::FAILURE;
+    }
 
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,

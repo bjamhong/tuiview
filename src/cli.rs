@@ -143,6 +143,12 @@ pub struct Args {
     /// anything written to stdout would corrupt the graphics stream.
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
+
+    /// Append a JSON record of every picture's path to this file: what changed on
+    /// the Mac, encode, decode and terminal times, bytes. For diagnosis; see
+    /// `src/stats.rs` for the fields.
+    #[arg(long, value_name = "PATH")]
+    pub stats: Option<PathBuf>,
 }
 
 /// How the remote framebuffer is mapped onto the terminal's pixel area.

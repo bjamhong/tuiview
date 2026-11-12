@@ -518,26 +518,34 @@ impl<B: Backend> Session<B> {
         }
         match update {
             Update::Bgra(rect, data) => {
-                if let Some(damage) = self.fb.apply_bgra(convert(rect), &data) {
+                let started = Instant::now();
+                let damage = self.fb.apply_bgra(convert(rect), &data);
+                record_update("bgra", convert(rect), damage, started);
+                if let Some(damage) = damage {
                     self.renderer.mark(damage);
                 }
             }
             Update::Jpeg(rect, data) => match decode_jpeg(&data) {
                 Ok((w, h, rgb)) => {
+                    let started = Instant::now();
                     // Trust the rectangle header for placement, but the JPEG for
                     // its own dimensions.
                     let rect = Rect::new(u32::from(rect.x), u32::from(rect.y), w, h);
-                    if let Some(damage) = self.fb.apply_rgb(rect, &rgb) {
+                    let damage = self.fb.apply_rgb(rect, &rgb);
+                    record_update("jpeg", rect, damage, started);
+                    if let Some(damage) = damage {
                         self.renderer.mark(damage);
                     }
                 }
                 Err(err) => tracing::warn!("dropping an undecodable JPEG rectangle: {err}"),
             },
             Update::Copy { dst, from } => {
-                if let Some(damage) =
-                    self.fb
-                        .copy_rect(convert(dst), u32::from(from.0), u32::from(from.1))
-                {
+                let started = Instant::now();
+                let damage = self
+                    .fb
+                    .copy_rect(convert(dst), u32::from(from.0), u32::from(from.1));
+                record_update("copy", convert(dst), damage, started);
+                if let Some(damage) = damage {
                     self.renderer.mark(damage);
                 }
             }
@@ -1506,7 +1514,9 @@ impl<B: Backend> Session<B> {
             self.renderer.replace_all(&mut buf);
         }
 
+        let composing = Instant::now();
         let stats = self.renderer.compose(&self.fb, &mut buf);
+        let compose_time = composing.elapsed();
         if stats.tiles > 0 {
             self.last_stats = stats;
         }
@@ -1514,7 +1524,19 @@ impl<B: Backend> Session<B> {
             kitty::end_sync(&mut buf);
         }
 
-        match self.writer.submit(buf) {
+        let bytes = buf.len();
+        let submitted = self.writer.submit(buf);
+        crate::stats::record(
+            "draw",
+            serde_json::json!({
+                "tiles": stats.tiles,
+                "pixels": stats.pixels,
+                "bytes": bytes,
+                "compose_us": crate::stats::micros(compose_time),
+                "dropped": matches!(submitted, Err(Busy::Full(_))),
+            }),
+        );
+        match submitted {
             Ok(()) => {
                 self.renderer.commit();
                 self.chrome.commit();
@@ -1950,6 +1972,23 @@ fn format_rtt(rtt: Option<Duration>) -> String {
         Some(rtt) => format!("{}ms", rtt.as_millis()),
         None => "--".to_string(),
     }
+}
+
+/// An `update` stats record: a rectangle applied to the held picture, the part of it
+/// that differed, and how long applying it took.
+fn record_update(source: &str, rect: Rect, damage: Option<Rect>, started: Instant) {
+    if !crate::stats::enabled() {
+        return;
+    }
+    let mut fields = serde_json::json!({
+        "source": source,
+        "rect": [rect.x, rect.y, rect.w, rect.h],
+        "us": crate::stats::micros(started.elapsed()),
+    });
+    if let Some(d) = damage {
+        fields["damage"] = serde_json::json!([d.x, d.y, d.w, d.h]);
+    }
+    crate::stats::record("update", fields);
 }
 
 fn convert(rect: crate::remote::Rect) -> Rect {

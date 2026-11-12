@@ -17,6 +17,10 @@
 //   1 FORMAT  u32 width, u32 height       a new stream; the next video is a keyframe
 //   2 VIDEO   u8 flags (1 keyframe), u64 capture time in microseconds, Annex B H.264
 //   3 STATE   u8: 0 capturing, 1 the screen is locked and cannot be captured
+//   4 INFO    about the VIDEO that follows: u64 capture time in microseconds (as in
+//             VIDEO), u32 microseconds from the screen's update to the encoder, u32
+//             microseconds encoding, u16 macOS's scale factor x100, u16 count, then count
+//             rectangles of u16 x, y, width, height: what macOS says changed
 // Viewer to agent:
 //   1 CONFIG  u16 frames per second, u32 bits per second, u8 flags (1: draw the
 //             pointer into the picture; a viewer drawing its own leaves it clear)
@@ -28,7 +32,7 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 
-let version = "0.2.0"
+let version = "0.3.0"
 
 // MARK: - Permissions
 
@@ -188,18 +192,23 @@ final class Encoder {
         if let session { VTCompressionSessionInvalidate(session) }
     }
 
-    func encode(_ pixels: CVPixelBuffer, at time: CMTime, captured: UInt64) {
+    func encode(_ pixels: CVPixelBuffer, at time: CMTime, captured: UInt64, change: Change) {
         guard let session else { return }
         var props: CFDictionary?
         if forceKeyframe {
             props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             forceKeyframe = false
         }
+        let submitted = mach_absolute_time()
         VTCompressionSessionEncodeFrame(
             session, imageBuffer: pixels, presentationTimeStamp: time, duration: .invalid,
             frameProperties: props, infoFlagsOut: nil
         ) { [weak self] status, _, sample in
             guard status == noErr, let sample, let self else { return }
+            let waited = change.shown > 0 && submitted > change.shown ? submitted - change.shown : 0
+            self.viewer.send(kind: 4, change.info(
+                captured: captured, waited: machMicros(waited),
+                encoding: machMicros(mach_absolute_time() - submitted)))
             self.emit(sample, captured: captured)
         }
     }
@@ -259,6 +268,56 @@ final class Encoder {
 // MARK: - Capture
 
 func microsNow() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1_000_000) }
+
+let timebase: mach_timebase_info_data_t = {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return info
+}()
+
+/// Mach ticks to microseconds, clamped to fit a u32.
+func machMicros(_ ticks: UInt64) -> UInt32 {
+    let micros = ticks * UInt64(timebase.numer) / UInt64(timebase.denom) / 1000
+    return UInt32(min(micros, UInt64(UInt32.max)))
+}
+
+/// What macOS said about one captured frame: when the screen showed it, and which
+/// parts changed since the last.
+struct Change {
+    /// Mach time of the screen update, or 0 when not given.
+    var shown: UInt64 = 0
+    var scale: Double = 1
+    var rects: [CGRect] = []
+
+    init(_ info: [SCStreamFrameInfo: Any]) {
+        shown = (info[.displayTime] as? UInt64) ?? 0
+        scale = (info[.scaleFactor] as? Double) ?? 1
+        if let raw = info[.dirtyRects] as? [Any] {
+            rects = raw.compactMap { ($0 as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } }
+        }
+    }
+
+    /// The INFO message body.
+    func info(captured: UInt64, waited: UInt32, encoding: UInt32) -> Data {
+        func u16(_ v: Double) -> [UInt8] {
+            withUnsafeBytes(of: UInt16(max(0, min(v, 65535))).bigEndian) { Array($0) }
+        }
+        var body = Data()
+        body.append(contentsOf: withUnsafeBytes(of: captured.bigEndian) { Array($0) })
+        body.append(contentsOf: withUnsafeBytes(of: waited.bigEndian) { Array($0) })
+        body.append(contentsOf: withUnsafeBytes(of: encoding.bigEndian) { Array($0) })
+        body.append(contentsOf: u16((scale * 100).rounded()))
+        let kept = rects.prefix(1000)
+        body.append(contentsOf: u16(Double(kept.count)))
+        for r in kept {
+            // Outward to whole pixels, so a fractional edge is never lost.
+            let x = r.minX.rounded(.down), y = r.minY.rounded(.down)
+            body.append(contentsOf: u16(x) + u16(y)
+                + u16(r.maxX.rounded(.up) - x) + u16(r.maxY.rounded(.up) - y))
+        }
+        return body
+    }
+}
 
 /// The main display's size in pixels.
 func mainDisplayPixels() -> (Int, Int) {
@@ -331,7 +390,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
             let pixels = CMSampleBufferGetImageBuffer(sample)
         else { return }
-        encoder?.encode(pixels, at: CMSampleBufferGetPresentationTimeStamp(sample), captured: microsNow())
+        encoder?.encode(
+            pixels, at: CMSampleBufferGetPresentationTimeStamp(sample), captured: microsNow(),
+            change: Change(info))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
