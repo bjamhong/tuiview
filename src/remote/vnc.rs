@@ -365,6 +365,9 @@ pub struct VncBackend {
 /// enough that a burst of resizes becomes one request, short enough not to feel slow.
 const APPLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
 
+/// How long a Mac is left after a resize before the next: see `Backend::resize_gap`.
+const APPLE_RESIZE_GAP: Duration = Duration::from_secs(1);
+
 impl VncBackend {
     fn new(client: VncClient, size: (u16, u16), opts: Options, apple: bool) -> Self {
         Self {
@@ -666,6 +669,14 @@ impl super::Backend for VncBackend {
     fn resize_settle(&self) -> Duration {
         if self.apple {
             APPLE_RESIZE_SETTLE
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn resize_gap(&self) -> Duration {
+        if self.apple {
+            APPLE_RESIZE_GAP
         } else {
             Duration::ZERO
         }

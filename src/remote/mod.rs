@@ -261,6 +261,13 @@ pub trait Backend {
     fn resize_settle(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+
+    /// How long to leave the remote after it has resized before asking for another
+    /// size. A Mac asked again 7 ms after finishing a resize lost its screen capture
+    /// for the session.
+    fn resize_gap(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
 }
 
 /// Somewhere to connect to, and the credentials for it.

@@ -54,6 +54,13 @@ const MAX_PRELUDE_MESSAGES: usize = 64;
 /// How long a full update request may hold back incremental ones.
 pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(4);
 
+/// How long a full request may go without a single pixel before the Mac is taken to have
+/// lost its screen capture for this session. A Mac mini on macOS 15.6, asked for a new
+/// display 7 ms after finishing the last one, went on sending pointer shapes and
+/// accepting requests with "screenptr not set" in its log, and never sent a picture again
+/// until the viewer reconnected.
+pub const CAPTURE_STALL: Duration = Duration::from_secs(10);
+
 /// The largest size, in pixels, every virtual display request says the display may
 /// grow to. macOS fixes a virtual display's maximum when it makes it (Open Screen
 /// Sharing: the agent passes it on as `maximumSizeInPixels`) and ignores later
@@ -256,6 +263,11 @@ pub struct AppleState {
     /// The pixels the updates since the last full request have covered, as one
     /// bounding box: a Mac may answer a full request over several updates.
     pub full_damage: Option<crate::remote::Rect>,
+    /// When the oldest full request that no pixel has answered went out. Unlike
+    /// `full_pending`, an update of nothing but a pointer shape does not clear it.
+    pub unanswered_since: Option<Instant>,
+    /// The stall has been reported, so it is not reported again.
+    pub stall_reported: bool,
 }
 
 impl AppleState {
@@ -271,6 +283,8 @@ impl AppleState {
             resized: false,
             home: framebuffer,
             full_damage: None,
+            unanswered_since: Some(Instant::now()),
+            stall_reported: false,
         }
     }
 
@@ -278,6 +292,16 @@ impl AppleState {
         self.full_pending = true;
         self.full_at = Some(Instant::now());
         self.full_damage = None;
+        self.unanswered_since.get_or_insert_with(Instant::now);
+    }
+
+    /// The Mac has had a full request for [`CAPTURE_STALL`] and sent no pixels at all,
+    /// reported once: the session is better reconnected than left on a frozen picture.
+    pub fn take_stall(&mut self) -> bool {
+        let stalled = self
+            .unanswered_since
+            .is_some_and(|at| at.elapsed() >= CAPTURE_STALL);
+        stalled && !std::mem::replace(&mut self.stall_reported, true)
     }
 
     /// Whether an incremental request may go out now.
@@ -293,6 +317,9 @@ impl AppleState {
     /// An update finished. `damage` is the bounding box of its pixel
     /// rectangles, if it had any.
     pub fn update_finished(&mut self, damage: Option<crate::remote::Rect>) {
+        if damage.is_some() {
+            self.unanswered_since = None;
+        }
         if !self.full_pending {
             return;
         }
@@ -407,6 +434,32 @@ mod tests {
         let mut a = AppleState::new((100, 100));
         a.full_at = Some(Instant::now() - FULL_REQUEST_PATIENCE);
         assert!(a.incremental_allowed());
+    }
+
+    #[test]
+    fn a_full_request_answered_by_nothing_but_pointers_is_a_stall() {
+        let mut a = AppleState::new((100, 100));
+        a.full_sent();
+        assert!(!a.take_stall());
+
+        // Pointer shapes come and go, the patience runs out, and still no pixel.
+        a.unanswered_since = Some(Instant::now() - CAPTURE_STALL);
+        a.full_at = Some(Instant::now() - FULL_REQUEST_PATIENCE);
+        a.update_finished(None);
+        assert!(!a.full_pending);
+        assert!(a.take_stall());
+        assert!(!a.take_stall(), "reported once");
+
+        // Any picture at all answers it.
+        let mut b = AppleState::new((100, 100));
+        b.unanswered_since = Some(Instant::now() - CAPTURE_STALL);
+        b.update_finished(Some(crate::remote::Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }));
+        assert!(!b.take_stall());
     }
 
     #[test]

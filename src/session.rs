@@ -727,10 +727,9 @@ impl<B: Backend> Session<B> {
                     // The terminal may have been resized again while the request
                     // was in flight, so check we are still in sync. A no-op unless
                     // our own target actually moved; left to the settle timer when
-                    // the size is still moving.
-                    if self.native_due.is_none() {
-                        self.request_native_size(false).await?;
-                    }
+                    // the size is still moving, and to the backend's gap after a
+                    // resize when it has one.
+                    self.recheck_native_size().await?;
                 }
                 // The server passed the request on and cannot say yet, so keep
                 // waiting: a later layout may report success.
@@ -879,6 +878,21 @@ impl<B: Backend> Session<B> {
             self.native_due = Some(Instant::now() + settle);
             Ok(())
         }
+    }
+
+    /// After a resize was answered or given up on, ask again if the target has moved:
+    /// at once, or after the backend's gap, pushing back a request already due sooner.
+    async fn recheck_native_size(&mut self) -> Result<()> {
+        let gap = self.backend.resize_gap();
+        if gap.is_zero() {
+            if self.native_due.is_none() {
+                self.request_native_size(false).await?;
+            }
+        } else {
+            let after = Instant::now() + gap;
+            self.native_due = Some(self.native_due.map_or(after, |due| due.max(after)));
+        }
+        Ok(())
     }
 
     /// Ask the server to match the terminal exactly.
@@ -1304,9 +1318,7 @@ impl<B: Backend> Session<B> {
             );
             self.resize = Resize::Native;
             self.relayout();
-            if self.native_due.is_none() {
-                self.request_native_size(false).await?;
-            }
+            self.recheck_native_size().await?;
         }
 
         // With frames arriving unbidden there is no request to time, so ask for a

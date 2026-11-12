@@ -381,7 +381,20 @@ impl VncInner {
     ) -> Option<ClientMsg> {
         match event {
             X11Event::Refresh => {
-                let state = lock_state(state);
+                let mut state = lock_state(state);
+                // Asked again and again for a picture that never comes: its screen
+                // capture for this session is gone, and only a new session brings it
+                // back. Ending this one lets the session reconnect.
+                if state.take_stall() {
+                    tracing::warn!(
+                        "the Mac has sent no picture for {:?} after a full request",
+                        apple::CAPTURE_STALL
+                    );
+                    if let Some(events) = &self.events {
+                        let _ = events
+                            .try_send(VncEvent::Error("the Mac stopped sending its screen".into()));
+                    }
+                }
                 // An incremental request behind a full one cancels it.
                 state
                     .incremental_allowed()
