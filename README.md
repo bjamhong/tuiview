@@ -71,7 +71,7 @@ unencrypted. Neither is the classic VNC password, which macOS only offers when
 
 In the default `--scale native`, tuiview asks the Mac for a virtual display exactly
 the size of the pane, so one Mac pixel is one pane pixel, and asks again when the pane
-is resized, once the pane has held its size for 0.6 s: a Mac rebuilds the display for
+is resized, once the pane has held its size for 0.3 s: a Mac rebuilds the display for
 every request, and a Mac mini hung up after about 25 of them in 7 seconds. macOS 15.6
 replaces its main display with the virtual one: windows move onto it, and every viewer
 sees that size. After the last viewer leaves it can keep that size for a while (on a

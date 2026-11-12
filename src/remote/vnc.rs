@@ -361,7 +361,9 @@ pub struct VncBackend {
 }
 
 /// How long a Mac's pane has to hold its size before a new display is asked for.
-const APPLE_RESIZE_SETTLE: Duration = Duration::from_millis(600);
+/// About the time a Mac takes to rebuild its display (0.3 s on a Mac mini): long
+/// enough that a burst of resizes becomes one request, short enough not to feel slow.
+const APPLE_RESIZE_SETTLE: Duration = Duration::from_millis(300);
 
 impl VncBackend {
     fn new(client: VncClient, size: (u16, u16), opts: Options, apple: bool) -> Self {
