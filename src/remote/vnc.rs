@@ -387,6 +387,8 @@ struct AgentLink {
     events: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<super::agent::AgentEvent>>,
     /// Since when the agent's pictures have been the wrong size, if they are.
     mismatched_since: Mutex<Option<std::time::Instant>>,
+    /// The frame rate the session asked for, for a restarted stream.
+    fps: std::sync::atomic::AtomicU32,
     /// Pictures are coming from the agent: Screen Sharing is asked for updates only
     /// often enough to keep the pointer's shape current.
     active: std::sync::atomic::AtomicBool,
@@ -431,6 +433,7 @@ impl VncBackend {
                             tx,
                             events: tokio::sync::Mutex::new(rx),
                             mismatched_since: Mutex::new(None),
+                            fps: std::sync::atomic::AtomicU32::new(60),
                             active: std::sync::atomic::AtomicBool::new(false),
                             asked_at: Mutex::new(std::time::Instant::now()),
                             pending: Mutex::new(VecDeque::new()),
@@ -710,7 +713,13 @@ impl VncBackend {
                             8_000_000,
                             link.tx.clone(),
                         ) {
-                            Ok(fresh) => *stream = Some(fresh),
+                            Ok(fresh) => {
+                                let fps = link.fps.load(Ordering::Relaxed);
+                                if fps != 60 {
+                                    fresh.set_frame_rate(fps);
+                                }
+                                *stream = Some(fresh)
+                            }
                             Err(err) => tracing::warn!("tuiview-agent did not restart: {err:#}"),
                         }
                     }
@@ -884,6 +893,15 @@ impl super::Backend for VncBackend {
             APPLE_RESIZE_SETTLE
         } else {
             Duration::ZERO
+        }
+    }
+
+    fn set_frame_rate(&self, fps: u32) {
+        if let Some(link) = &self.agent {
+            link.fps.store(fps, std::sync::atomic::Ordering::Relaxed);
+            if let Some(stream) = link.stream.lock().unwrap().as_ref() {
+                stream.set_frame_rate(fps);
+            }
         }
     }
 

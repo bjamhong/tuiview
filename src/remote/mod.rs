@@ -269,6 +269,10 @@ pub trait Backend {
     fn resize_gap(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+
+    /// The session will draw at most `fps` frames a second; a source that can send
+    /// fewer may as well.
+    fn set_frame_rate(&self, _fps: u32) {}
 }
 
 /// Somewhere to connect to, and the credentials for it.

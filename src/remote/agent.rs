@@ -52,6 +52,20 @@ exec nc -U "$S""#;
 /// with it the agent.
 pub struct AgentStream {
     child: Arc<Mutex<Child>>,
+    /// The way to the agent, for a change of pace.
+    stdin: Mutex<std::process::ChildStdin>,
+    bitrate: u32,
+}
+
+/// A CONFIG message: frames per second and bits per second; the pointer is ours to draw.
+fn config_message(fps: u32, bitrate: u32) -> Vec<u8> {
+    let mut config = vec![1u8];
+    config.extend_from_slice(&(fps.clamp(1, 120) as u16).to_be_bytes());
+    config.extend_from_slice(&bitrate.to_be_bytes());
+    config.push(0);
+    let mut message = (config.len() as u32).to_be_bytes().to_vec();
+    message.extend_from_slice(&config);
+    message
 }
 
 impl AgentStream {
@@ -83,29 +97,38 @@ impl AgentStream {
             .spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = child.stdout.take().expect("piped");
-        // CONFIG: frames per second and bits per second; the cursor is ours to draw.
-        let mut config = vec![1u8];
-        config.extend_from_slice(&(fps.min(120) as u16).to_be_bytes());
-        config.extend_from_slice(&bitrate.to_be_bytes());
-        config.push(0);
-        let mut message = (config.len() as u32).to_be_bytes().to_vec();
-        message.extend_from_slice(&config);
-        stdin.write_all(&message)?;
+        stdin.write_all(&config_message(fps, bitrate))?;
         stdin.flush()?;
 
         let child = Arc::new(Mutex::new(child));
         std::thread::Builder::new()
             .name("agent".into())
             .spawn(move || {
-                // Held so the agent sees the viewer as connected until the stream ends.
-                let _stdin = stdin;
                 let why = match read_stream(&mut stdout, &tx) {
                     Ok(()) => "the agent ended the stream".to_string(),
                     Err(err) => format!("{err:#}"),
                 };
                 let _ = tx.blocking_send(AgentEvent::Gone(why));
             })?;
-        Ok(Self { child })
+        Ok(Self {
+            child,
+            stdin: Mutex::new(stdin),
+            bitrate,
+        })
+    }
+
+    /// Ask the agent for at most `fps` frames a second from now on, with the bitrate cut
+    /// in proportion: the same quality a frame, fewer frames.
+    pub fn set_frame_rate(&self, fps: u32) {
+        let bitrate = (u64::from(self.bitrate) * u64::from(fps.max(1)) / 60).max(1_000_000) as u32;
+        if let Ok(mut stdin) = self.stdin.lock() {
+            let sent = stdin
+                .write_all(&config_message(fps, bitrate))
+                .and_then(|()| stdin.flush());
+            if let Err(err) = sent {
+                tracing::warn!("could not tell tuiview-agent the frame rate: {err}");
+            }
+        }
     }
 }
 

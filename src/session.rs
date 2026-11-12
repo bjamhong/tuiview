@@ -1724,6 +1724,8 @@ impl<B: Backend> Session<B> {
             _ => self.desktop_frame_time,
         };
         self.retime = true;
+        self.backend
+            .set_frame_rate((1.0 / self.frame_time.as_secs_f64()).round() as u32);
 
         let zoom = if handheld {
             self.handheld_zoom
