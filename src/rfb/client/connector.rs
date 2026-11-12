@@ -2,6 +2,7 @@ use super::{
     auth::{AuthHelper, AuthResult, SecurityType},
     connection::VncClient,
 };
+use crate::rfb::apple::{self, srp};
 use std::future::Future;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -30,8 +31,17 @@ where
         Box::pin(async move {
             match self {
                 VncState::Handshake(mut connector) => {
-                    // Read the rfbversion informed by the server
-                    let rfbversion = VncVersion::read(&mut connector.stream).await?;
+                    // Read the rfbversion informed by the server. A Mac says 3.889,
+                    // speaks 3.8 and expects 3.8 back.
+                    let mut banner = [0_u8; 12];
+                    connector.stream.read_exact(&mut banner).await?;
+                    connector.apple_server = &banner == apple::APPLE_BANNER;
+                    let rfbversion = if connector.apple_server {
+                        info!("the server is macOS Screen Sharing");
+                        VncVersion::RFB38
+                    } else {
+                        VncVersion::from(banner)
+                    };
                     trace!(
                         "Our version {:?}, server version {:?}",
                         connector.rfb_version, rfbversion
@@ -52,7 +62,44 @@ where
                     let security_types =
                         SecurityType::read(&mut connector.stream, &connector.rfb_version).await?;
 
-                    assert!(!security_types.is_empty());
+                    if security_types.is_empty() {
+                        return Err(VncError::General(
+                            "the server offers no security type this client knows".into(),
+                        ));
+                    }
+
+                    // macOS Screen Sharing: its SRP logins, 33 before 36.
+                    let apple_type = [SecurityType::AppleRsaSrp, SecurityType::AppleSrp]
+                        .into_iter()
+                        .find(|t| security_types.contains(t));
+                    if let Some(chosen) = apple_type {
+                        let login = connector.apple_login(chosen).await?;
+                        info!("auth done, client connected");
+                        return Ok(VncState::Connected(
+                            VncClient::new(
+                                connector.stream,
+                                connector.allow_shared,
+                                connector.pixel_format,
+                                connector.encodings,
+                                connector.quality,
+                                connector.compression,
+                                Some(login.wrap_key),
+                            )
+                            .await?,
+                        ));
+                    }
+                    if !security_types.contains(&SecurityType::None)
+                        && !security_types.contains(&SecurityType::VncAuth)
+                        && security_types.iter().any(|t| {
+                            matches!(t, SecurityType::AppleDh | SecurityType::AppleKerberos)
+                        })
+                    {
+                        return Err(VncError::General(
+                            "this Mac offers only Apple's older logins (types 30 and 35). Type 30 \
+                             encrypts the password but not the session, so it is not supported"
+                                .into(),
+                        ));
+                    }
 
                     if security_types.contains(&SecurityType::None) {
                         match connector.rfb_version {
@@ -137,6 +184,7 @@ where
                             connector.encodings,
                             connector.quality,
                             connector.compression,
+                            None,
                         )
                         .await?,
                     ))
@@ -155,6 +203,15 @@ where
     }
 }
 
+/// The account an Apple login uses, and the host key it expects.
+#[derive(Debug, Clone, Default)]
+pub struct AppleAccount {
+    /// The name of an account on the Mac.
+    pub username: String,
+    /// The fingerprint pinned for this Mac's host key, if there is one.
+    pub host_key_pin: Option<String>,
+}
+
 /// Connection Builder to setup a vnc client
 pub struct VncConnector<S, F>
 where
@@ -163,6 +220,9 @@ where
 {
     stream: S,
     auth_methond: Option<F>,
+    /// The server announced itself as macOS Screen Sharing.
+    apple_server: bool,
+    apple_account: Option<AppleAccount>,
     rfb_version: VncVersion,
     allow_shared: bool,
     pixel_format: Option<PixelFormat>,
@@ -207,6 +267,8 @@ where
         Self {
             stream,
             auth_methond: None,
+            apple_server: false,
+            apple_account: None,
             allow_shared: true,
             rfb_version: VncVersion::RFB38,
             pixel_format: None,
@@ -258,6 +320,59 @@ where
     pub fn set_auth_method(mut self, auth_callback: F) -> Self {
         self.auth_methond = Some(auth_callback);
         self
+    }
+
+    /// The account and host key pin for macOS Screen Sharing. The password comes
+    /// from [`Self::set_auth_method`] as for any other server, and is only asked
+    /// for once the Mac's host key has been checked.
+    pub fn set_apple_account(mut self, account: AppleAccount) -> Self {
+        self.apple_account = Some(account);
+        self
+    }
+
+    /// Run one of Apple's SRP logins. The type byte goes out with the first
+    /// message, as a Mac requires.
+    async fn apple_login(&mut self, chosen: SecurityType) -> Result<srp::Login, VncError> {
+        let account = self.apple_account.clone().unwrap_or_default();
+        // A missing password is not an error yet: under type 33 the host key is
+        // checked first, and only then is the password needed.
+        let password = match self.auth_methond.take() {
+            Some(f) => match f.await {
+                Ok(p) => Some(p),
+                Err(VncError::NoPassword) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        let prefix = [u8::from(chosen)];
+        let creds = srp::Account {
+            username: &account.username,
+            password: password.as_deref(),
+        };
+        let login = if chosen == SecurityType::AppleRsaSrp {
+            srp::handshake_33(
+                &mut self.stream,
+                &prefix,
+                &creds,
+                account.host_key_pin.as_deref(),
+            )
+            .await
+        } else {
+            tracing::warn!(
+                "this Mac offers only type 36, which sends the account name in clear and \
+                 has no host key to check"
+            );
+            srp::handshake_36(&mut self.stream, &prefix, &creds).await
+        };
+        drop(password);
+        if let Ok(srp::Login {
+            fingerprint: Some(fp),
+            ..
+        }) = &login
+        {
+            info!(fingerprint = %fp, "the Mac's host key matches its pin");
+        }
+        login
     }
 
     /// The max vnc version that we supported

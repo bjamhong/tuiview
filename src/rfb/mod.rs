@@ -40,6 +40,7 @@
 //! the stream on first use. Upstream's own README notes TRLE was never verified
 //! against a server. Tight and ZRLE cover everything real servers negotiate.
 
+pub(crate) mod apple;
 mod client;
 mod codec;
 mod config;
@@ -47,7 +48,7 @@ mod error;
 mod event;
 
 pub use client::clipboard::Caps as ClipboardCaps;
-pub use client::{VncClient, VncConnector};
+pub use client::{AppleAccount, VncClient, VncConnector};
 pub use config::{PixelFormat, VncEncoding, VncVersion, hint};
 pub use error::VncError;
 pub use event::{VncEvent, X11Event, fence};

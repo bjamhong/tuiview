@@ -31,6 +31,10 @@ pub(super) enum ClientMsg {
         flags: u32,
         payload: Vec<u8>,
     },
+    /// A message already encoded, sent as it is. Apple's own messages go out
+    /// this way; inside its record layer each write is one record, so a whole
+    /// message has to leave in one write, which this does.
+    Raw(Vec<u8>),
 }
 
 impl ClientMsg {
@@ -39,6 +43,10 @@ impl ClientMsg {
         S: AsyncWrite + Unpin,
     {
         match self {
+            ClientMsg::Raw(bytes) => {
+                writer.write_all(&bytes).await?;
+                Ok(())
+            }
             ClientMsg::SetPixelFormat(pf) => {
                 // +--------------+--------------+--------------+
                 // | No. of bytes | Type [Value] | Description  |

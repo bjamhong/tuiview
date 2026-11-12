@@ -25,6 +25,27 @@ pub enum VncError {
     IoError(#[from] std::io::Error),
     #[error("VNC Error with message: {0}")]
     General(String),
+    /// The server said something this client cannot make sense of.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    /// The login was refused.
+    #[error("{0}")]
+    AuthFailed(String),
+    /// The password was right and the account still may not share the screen.
+    #[error("{0}")]
+    AccessDenied(String),
+    /// Something about the account is missing, such as its name.
+    #[error("{0}")]
+    CredentialsRequired(String),
+    /// A Mac presented a host key nothing is pinned for yet.
+    #[error("the Mac's host key ({bits}-bit RSA) is not known yet: {fingerprint}")]
+    HostKeyUnknown { fingerprint: String, bits: usize },
+    /// A Mac presented a different host key from the one pinned for it.
+    #[error(
+        "the Mac's host key has changed. Pinned {expected}, presented {actual}. \
+         Someone may be intercepting the connection, or the Mac was reinstalled"
+    )]
+    HostKeyChanged { expected: String, actual: String },
 }
 
 impl<T> From<tokio::sync::mpsc::error::SendError<T>> for VncError {

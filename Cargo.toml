@@ -38,11 +38,34 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zune-jpeg = "0.5"
+# macOS Screen Sharing: SRP login (security types 33 and 36) and the AES record
+# layer that follows it. Same versions DeskVNC builds against.
+aes = "0.9"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+num-bigint-dig = "0.9"
+rand = "0.10"
+zeroize = "1.8"
 
 # The perf test drives the same pipeline stages the renderer uses.
 [dev-dependencies]
 base64 = "0.23"
 flate2 = "1.1"
+hex = "0.4"
+
+# The big-number and hash crates do 4096-bit modular exponentiation and RSA key
+# generation in the tests; unoptimised that takes minutes.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

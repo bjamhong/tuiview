@@ -1,0 +1,393 @@
+//! macOS Screen Sharing: Apple's SRP logins and the encrypted session after them.
+//!
+//! A Mac announces itself with version `RFB 003.889` and offers only its own
+//! security types. Of those this client speaks 33 (SRP inside an RSA envelope,
+//! which hides the account name and lets the Mac's host key be pinned) and,
+//! when 33 is missing, 36 (the same SRP in clear). Type 30, Apple's older
+//! Diffie-Hellman login, protects only the password and leaves the session
+//! that follows unencrypted, so it is not implemented.
+//!
+//! After an SRP login and the ordinary ServerInit the client sends a short
+//! cleartext prelude, the Mac answers with a rekey that carries the session's
+//! AES key, and from then on every message in both directions travels inside
+//! the record layer in [`record`]:
+//!
+//! ```text
+//! C->S ClientInit 0xC1            S->C ServerInit
+//! C->S ViewerInfo, SetEncryption(1), SetMode(1), SetEncryption(2)
+//! S->C FramebufferUpdate [rekey]  (cleartext; may arrive at any point above)
+//! ---- record layer from here ----
+//! C->S SetEncodings, FramebufferUpdateRequest, AutoFrameBufferUpdate,
+//!      AutoPasteboard
+//! S->C layout, keysyms, input source, device info, cursor, then updates
+//! ```
+//!
+//! The protocol knowledge here is DeskVNC's (see the headers of `record.rs`,
+//! `wire.rs` and `srp.rs`), which worked it out against real Macs and Apple's
+//! own client. `start_session` and the session state below follow its
+//! `apple/mod.rs` and run loop, reshaped for this client's reader and writer
+//! tasks.
+
+#[cfg(test)]
+mod fake_mac;
+pub mod record;
+pub mod srp;
+pub mod wire;
+
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub use crate::rfb::VncError;
+pub use record::{ContentKeys, RecordStream, RekeyHandle};
+
+pub type Result<T> = std::result::Result<T, VncError>;
+
+/// The version a Mac announces. It expects `RFB 003.008` back.
+pub const APPLE_BANNER: &[u8; 12] = b"RFB 003.889\n";
+
+/// Messages the server may send before the first rekey that we skip.
+const MAX_PRELUDE_MESSAGES: usize = 64;
+
+/// How long a full update request may hold back incremental ones.
+pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The share of the screen an update has to cover to count as the answer to a
+/// full request. DeskVNC's figure.
+pub const FULL_ANSWER_COVERAGE: f64 = 0.9;
+
+pub(crate) fn map_eof(e: std::io::Error) -> VncError {
+    VncError::IoError(e)
+}
+
+pub(crate) async fn read_exact_vec<R: AsyncRead + Unpin>(r: &mut R, n: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    r.read_exact(&mut buf).await.map_err(map_eof)?;
+    Ok(buf)
+}
+
+pub(crate) async fn read_u32<R: AsyncRead + Unpin>(r: &mut R) -> Result<u32> {
+    r.read_u32().await.map_err(map_eof)
+}
+
+/// Read exactly `n` bytes, refusing a length above `max` before allocating.
+pub(crate) async fn read_bytes_max<R: AsyncRead + Unpin>(
+    r: &mut R,
+    n: usize,
+    max: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    if n > max {
+        return Err(VncError::Protocol(format!(
+            "{what} of {n} bytes is larger than the {max} allowed"
+        )));
+    }
+    read_exact_vec(r, n).await
+}
+
+pub(crate) async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<()> {
+    w.write_all(bytes).await.map_err(map_eof)?;
+    w.flush().await.map_err(map_eof)
+}
+
+/// `AA:BB:...` over SHA-256 of the key's DER, the form people compare by eye.
+pub fn format_fingerprint(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Strip separators and uppercase, so a pin written either way compares.
+pub fn normalize_fingerprint(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// SHA-256 of arbitrary bytes, formatted as a fingerprint.
+#[cfg(test)]
+pub fn fingerprint_of(bytes: &[u8]) -> String {
+    format_fingerprint(&Sha256::digest(bytes))
+}
+
+/// Send the cleartext prelude and wait for the first rekey, then start the
+/// record layer. Call it right after ServerInit has been read.
+pub async fn start_session<S>(
+    mut stream: S,
+    wrap_key: &[u8; 16],
+) -> Result<(RecordStream<S>, RekeyHandle)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut out = Vec::with_capacity(96);
+    // Without ViewerInfo the Mac never says its clipboard changed; with a
+    // shorter one it stalls. DeskVNC's notes.
+    out.extend_from_slice(&wire::viewer_info());
+    out.extend_from_slice(&wire::set_encryption_start());
+    out.extend_from_slice(&wire::set_mode(true));
+    out.extend_from_slice(&wire::set_encryption_finish());
+    write_all(&mut stream, &out).await?;
+
+    let keys = read_first_rekey(&mut stream, wrap_key).await?;
+    tracing::info!(generation = keys.generation, "Apple record layer starting");
+    Ok(RecordStream::new(stream, &keys))
+}
+
+/// Read cleartext server messages until the rekey rectangle arrives.
+///
+/// The server sends it as soon as it has SetEncryption(1). A heartbeat may
+/// come first and is skipped; anything else before the rekey cannot be
+/// framed without knowing the session's encodings, so it is an error.
+async fn read_first_rekey<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    wrap_key: &[u8; 16],
+) -> Result<ContentKeys> {
+    for _ in 0..MAX_PRELUDE_MESSAGES {
+        let ty = stream.read_u8().await.map_err(map_eof)?;
+        match ty {
+            0 => {
+                let _pad = stream.read_u8().await.map_err(map_eof)?;
+                let count = stream.read_u16().await.map_err(map_eof)?;
+                let mut header = [0u8; 12];
+                stream.read_exact(&mut header).await.map_err(map_eof)?;
+                let enc = i32::from_be_bytes(header[8..12].try_into().expect("four"));
+                if enc != wire::encoding::REKEY {
+                    return Err(VncError::Protocol(format!(
+                        "the Mac sent encoding {enc} before the session key"
+                    )));
+                }
+                if count != 1 {
+                    tracing::warn!(count, "rekey update carries more than one rectangle");
+                }
+                let payload =
+                    read_bytes_max(stream, record::REKEY_LEN, record::REKEY_LEN, "rekey").await?;
+                return record::unwrap_rekey(wrap_key, &payload);
+            }
+            wire::server_msg::MISC_STATUS => {
+                let cmd = wire::read_misc_status(stream).await?;
+                tracing::debug!(cmd, "MiscStatus before the session key");
+            }
+            other => {
+                return Err(VncError::Protocol(format!(
+                    "the Mac sent message type {other} before the session key"
+                )));
+            }
+        }
+    }
+    Err(VncError::Protocol(
+        "the Mac never sent the session key".into(),
+    ))
+}
+
+/// The encodings an Apple session asks for: only what this client can decode,
+/// zlib first as the native viewer does, and Apple's metadata. Sent once: a
+/// Mac sent a different SetEncodings mid session goes silent (DeskVNC).
+pub fn session_encodings(local_cursor: bool) -> Vec<i32> {
+    let mut v = vec![
+        crate::rfb::VncEncoding::Zlib as i32,
+        crate::rfb::VncEncoding::Zrle as i32,
+        crate::rfb::VncEncoding::CopyRect as i32,
+        crate::rfb::VncEncoding::Raw as i32,
+        crate::rfb::VncEncoding::LastRectPseudo as i32,
+        crate::rfb::VncEncoding::DesktopSizePseudo as i32,
+    ];
+    if local_cursor {
+        v.push(crate::rfb::VncEncoding::CursorPseudo as i32);
+    }
+    v.extend_from_slice(&wire::encoding::ADVERTISED);
+    if !local_cursor {
+        // Apple's own cursor rectangle is advertised in ADVERTISED; leaving it
+        // in under view-only would stop the Mac drawing its pointer into the
+        // picture, which is the only way to see where the real one is.
+        v.retain(|e| *e != wire::encoding::CURSOR);
+    }
+    v
+}
+
+/// What the reader and writer share about an Apple session.
+///
+/// A Mac keeps one update request, the last one it was sent, rather than the
+/// union of all of them: an incremental request sent behind a full one
+/// cancels the full picture. So incremental requests are held back while a
+/// full one waits for its picture, for at most [`FULL_REQUEST_PATIENCE`].
+#[derive(Debug)]
+pub struct AppleState {
+    /// A full (non-incremental) request is out and its picture has not come.
+    pub full_pending: bool,
+    pub full_at: Option<Instant>,
+    /// Whether the full picture has been asked for again after the Mac
+    /// announced its desktop.
+    pub rearmed_after_announce: bool,
+    /// The logical size pointer positions are given in, when the Mac's layout
+    /// says it differs from the framebuffer (a HiDPI display).
+    pub logical: Option<(u16, u16)>,
+    /// The framebuffer size, kept here for the pointer mapping.
+    pub framebuffer: (u16, u16),
+}
+
+impl AppleState {
+    pub fn new(framebuffer: (u16, u16)) -> Self {
+        Self {
+            // The opening sends one.
+            full_pending: true,
+            full_at: Some(Instant::now()),
+            rearmed_after_announce: false,
+            logical: None,
+            framebuffer,
+        }
+    }
+
+    pub fn full_sent(&mut self) {
+        self.full_pending = true;
+        self.full_at = Some(Instant::now());
+    }
+
+    /// Whether an incremental request may go out now.
+    pub fn incremental_allowed(&self) -> bool {
+        !self.full_pending || self.full_overdue()
+    }
+
+    pub fn full_overdue(&self) -> bool {
+        self.full_at
+            .is_some_and(|at| at.elapsed() >= FULL_REQUEST_PATIENCE)
+    }
+
+    /// An update finished. `damage` is the bounding box of its pixel
+    /// rectangles, if it had any.
+    pub fn update_finished(&mut self, damage: Option<crate::remote::Rect>) {
+        if !self.full_pending {
+            return;
+        }
+        let Some(d) = damage else { return };
+        let screen = self.framebuffer.0 as f64 * self.framebuffer.1 as f64;
+        let covered = d.width as f64 * d.height as f64;
+        if (screen > 0.0 && covered >= screen * FULL_ANSWER_COVERAGE) || self.full_overdue() {
+            self.full_pending = false;
+            self.full_at = None;
+        }
+    }
+
+    /// Map a framebuffer position to the logical one the Mac expects.
+    pub fn map_pointer(&self, x: u16, y: u16) -> (u16, u16) {
+        let fb = self.framebuffer;
+        match self.logical {
+            Some((lw, lh)) if fb.0 > 0 && fb.1 > 0 && (lw, lh) != fb => (
+                ((x as u32 * lw as u32) / fb.0 as u32).min(lw.saturating_sub(1) as u32) as u16,
+                ((y as u32 * lh as u32) / fb.1 as u32).min(lh.saturating_sub(1) as u32) as u16,
+            ),
+            _ => (x, y),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn pointer_maps_to_the_logical_size() {
+        let mut a = AppleState::new((3840, 2160));
+        assert_eq!(a.map_pointer(100, 50), (100, 50));
+        a.logical = Some((1920, 1080));
+        assert_eq!(a.map_pointer(3838, 2158), (1919, 1079));
+        assert_eq!(a.map_pointer(0, 0), (0, 0));
+    }
+
+    #[test]
+    fn a_full_request_holds_incremental_ones_until_its_picture() {
+        let mut a = AppleState::new((100, 100));
+        assert!(!a.incremental_allowed());
+        // Metadata only: still waiting.
+        a.update_finished(None);
+        assert!(!a.incremental_allowed());
+        // A small damage rectangle is the answer to something else.
+        a.update_finished(Some(crate::remote::Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        }));
+        assert!(!a.incremental_allowed());
+        // The whole screen is the answer.
+        a.update_finished(Some(crate::remote::Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        }));
+        assert!(a.incremental_allowed());
+    }
+
+    #[test]
+    fn an_unanswered_full_request_stops_holding_back_after_a_while() {
+        let mut a = AppleState::new((100, 100));
+        a.full_at = Some(Instant::now() - FULL_REQUEST_PATIENCE);
+        assert!(a.incremental_allowed());
+    }
+
+    #[test]
+    fn view_only_sessions_leave_the_cursor_to_the_mac() {
+        assert!(session_encodings(true).contains(&wire::encoding::CURSOR));
+        assert!(!session_encodings(false).contains(&wire::encoding::CURSOR));
+        assert!(
+            !session_encodings(false).contains(&(crate::rfb::VncEncoding::CursorPseudo as i32))
+        );
+        // Rekeys must always be accepted.
+        assert!(session_encodings(false).contains(&wire::encoding::REKEY));
+    }
+
+    #[tokio::test]
+    async fn prelude_skips_a_heartbeat_and_takes_the_rekey() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let wrap = [9u8; 16];
+        let keys = ContentKeys {
+            generation: 1,
+            key: [3; 16],
+            iv: [4; 16],
+        };
+        let wrapped = record::wrap_rekey(&wrap, &keys);
+        let task = tokio::spawn(async move {
+            let mut got = vec![0u8; wire::viewer_info().len() + 12 + 4 + 8];
+            server.read_exact(&mut got).await.unwrap();
+            server
+                .write_all(&[0x14, 0, 0, 4, 0, 1, 0, 12])
+                .await
+                .unwrap();
+            let mut fbu = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            fbu.extend_from_slice(&wire::encoding::REKEY.to_be_bytes());
+            fbu.extend_from_slice(&wrapped);
+            server.write_all(&fbu).await.unwrap();
+            (got, server)
+        });
+        let (_stream, handle) = start_session(client, &wrap).await.unwrap();
+        assert_eq!(handle.generation(), 1);
+        let (sent, _server) = task.await.unwrap();
+        let vi = wire::viewer_info();
+        assert_eq!(&sent[..vi.len()], &vi[..]);
+        let rest = &sent[vi.len()..];
+        assert_eq!(&rest[..12], &wire::set_encryption_start());
+        assert_eq!(&rest[12..16], &wire::set_mode(true));
+        assert_eq!(&rest[16..], &wire::set_encryption_finish());
+    }
+
+    #[tokio::test]
+    async fn prelude_refuses_a_picture_before_the_key() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut fbu = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10];
+            fbu.extend_from_slice(&0i32.to_be_bytes());
+            server.write_all(&fbu).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        });
+        assert!(matches!(
+            start_session(client, &[0; 16]).await,
+            Err(VncError::Protocol(_))
+        ));
+    }
+}

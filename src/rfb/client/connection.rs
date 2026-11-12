@@ -9,7 +9,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
@@ -18,6 +20,7 @@ use tracing::*;
 use super::clipboard;
 use super::messages::{ClientMsg, ServerMsg};
 use crate::remote::{Rect, ResizeStatus, ScreenInfo, ScreenLayout};
+use crate::rfb::apple::{self, AppleState, RekeyHandle, wire as apple_wire};
 use crate::rfb::{PixelFormat, VncEncoding, VncError, VncEvent, X11Event, codec};
 
 const CHANNEL_SIZE: usize = 4096;
@@ -93,6 +96,25 @@ struct VncInner {
     output_ch: Receiver<VncEvent>,
     tasks: Vec<JoinHandle<()>>,
     closed: bool,
+    /// Set for a macOS Screen Sharing session, whose requests and messages
+    /// follow Apple's rules rather than RFC 6143's.
+    apple: Option<Arc<std::sync::Mutex<AppleState>>>,
+}
+
+/// What the read loop needs for an Apple session: the handle that applies a
+/// rekey arriving inside the record layer, the state shared with the writer,
+/// a way to send the messages the Mac's announcements call for, and its
+/// cursor cache.
+pub(super) struct AppleReader {
+    rekey: RekeyHandle,
+    state: Arc<std::sync::Mutex<AppleState>>,
+    tx: Sender<ClientMsg>,
+    cursors: apple_wire::CursorCache,
+    clipboard: bool,
+}
+
+fn lock_state(state: &std::sync::Mutex<AppleState>) -> std::sync::MutexGuard<'_, AppleState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl VncInner {
@@ -103,10 +125,14 @@ impl VncInner {
         encodings: Vec<VncEncoding>,
         quality: Option<u8>,
         compression: Option<u8>,
+        apple_key: Option<[u8; 16]>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        if let Some(key) = apple_key {
+            return Self::new_apple(stream, shared, pixel_format, &encodings, key).await;
+        }
         let (output_tx, output_rx) = channel(CHANNEL_SIZE);
         let (input_tx, input_rx) = channel(CHANNEL_SIZE);
 
@@ -164,7 +190,7 @@ impl VncInner {
                     Ok(())
                 }
             };
-            if let Err(err) = read_loop(&mut reader, &pf, &output_func).await {
+            if let Err(err) = read_loop_with(&mut reader, &pf, &output_func, None).await {
                 match &err {
                     // The peer going away is how a session normally ends.
                     VncError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -190,12 +216,176 @@ impl VncInner {
             output_ch: output_rx,
             tasks: vec![reader, writer],
             closed: false,
+            apple: None,
         })
+    }
+
+    /// The same for macOS Screen Sharing after an SRP login: Apple's
+    /// ClientInit, ServerInit, the cleartext prelude and first rekey, then
+    /// everything else inside the record layer.
+    async fn new_apple<S>(
+        mut stream: S,
+        shared: bool,
+        wanted_format: Option<PixelFormat>,
+        encodings: &[VncEncoding],
+        wrap_key: [u8; 16],
+    ) -> Result<Self, VncError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (output_tx, output_rx) = channel(CHANNEL_SIZE);
+        let (input_tx, input_rx) = channel(CHANNEL_SIZE);
+
+        // The native viewer's ClientInit carries two Apple bits beside the
+        // shared flag.
+        let init = if shared {
+            apple_wire::CLIENT_INIT_SHARED
+        } else {
+            apple_wire::CLIENT_INIT_EXCLUSIVE
+        };
+        stream.write_all(&[init]).await?;
+        let (name, (width, height), native) = read_server_init_fields(&mut stream).await?;
+        output_tx
+            .send(VncEvent::SetResolution((width, height).into()))
+            .await?;
+
+        let (mut records, rekey) = apple::start_session(stream, &wrap_key).await?;
+
+        // The Mac's own format is used when it is the one asked for, which a
+        // Mac's 32-bit true colour is; the native viewer sends no
+        // SetPixelFormat. Anything else is asked for after SetEncodings.
+        let pf = wanted_format.unwrap_or(native);
+        let local_cursor = encodings.contains(&VncEncoding::CursorPseudo);
+        let clipboard = encodings.contains(&VncEncoding::ExtendedClipboardPseudo);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // Each message is its own write, because inside the record layer each
+        // write is one record and a record carries one message.
+        ClientMsg::SetEncodingsRaw(apple::session_encodings(local_cursor))
+            .write(&mut records)
+            .await?;
+        if <PixelFormat as Into<Vec<u8>>>::into(pf) != <PixelFormat as Into<Vec<u8>>>::into(native)
+        {
+            debug!("asking the Mac for {pf:?} instead of its own {native:?}");
+            ClientMsg::SetPixelFormat(pf).write(&mut records).await?;
+        } else {
+            debug!("using the Mac's own pixel format: {native:?}");
+        }
+        ClientMsg::FramebufferUpdateRequest(full, 0)
+            .write(&mut records)
+            .await?;
+        ClientMsg::Raw(apple_wire::auto_framebuffer_update(full).to_vec())
+            .write(&mut records)
+            .await?;
+        if clipboard {
+            ClientMsg::Raw(apple_wire::auto_pasteboard(true).to_vec())
+                .write(&mut records)
+                .await?;
+        }
+        records.flush().await?;
+
+        let state = Arc::new(std::sync::Mutex::new(AppleState::new((width, height))));
+        let mut apple_reader = AppleReader {
+            rekey,
+            state: state.clone(),
+            tx: input_tx.clone(),
+            cursors: apple_wire::CursorCache::default(),
+            clipboard,
+        };
+
+        let (read_half, write_half) = tokio::io::split(records);
+        let reader = tokio::spawn(async move {
+            let mut reader = BufReader::with_capacity(READ_BUFFER, read_half);
+            let output_func = |e| {
+                let tx = output_tx.clone();
+                async move {
+                    tx.send(e).await?;
+                    Ok(())
+                }
+            };
+            if let Err(err) =
+                read_loop_with(&mut reader, &pf, &output_func, Some(&mut apple_reader)).await
+            {
+                match &err {
+                    VncError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        trace!("the Mac closed the connection");
+                    }
+                    _ => error!("error while decoding: {err:?}"),
+                }
+                let _ = output_func(VncEvent::Error(err.to_string())).await;
+            }
+            trace!("decode task stops");
+        });
+        let writer = tokio::spawn(async move {
+            write_loop(write_half, input_rx).await;
+            trace!("write task stops");
+        });
+
+        info!("macOS Screen Sharing session with {name} starts");
+        Ok(Self {
+            name,
+            screen: (width, height),
+            input_ch: input_tx,
+            output_ch: output_rx,
+            tasks: vec![reader, writer],
+            closed: false,
+            apple: Some(state),
+        })
+    }
+
+    /// Rewrite or drop a message for an Apple session. `None` drops it.
+    fn apple_message(
+        &self,
+        state: &std::sync::Mutex<AppleState>,
+        event: X11Event,
+    ) -> Option<ClientMsg> {
+        match event {
+            X11Event::Refresh => {
+                let state = lock_state(state);
+                // An incremental request behind a full one cancels it.
+                state
+                    .incremental_allowed()
+                    .then(|| ClientMsg::FramebufferUpdateRequest(self.full_rect(), 1))
+            }
+            X11Event::FullRefresh => {
+                lock_state(state).full_sent();
+                Some(ClientMsg::FramebufferUpdateRequest(self.full_rect(), 0))
+            }
+            X11Event::KeyEvent(key) => Some(ClientMsg::KeyEvent(key.keysym, key.down)),
+            X11Event::PointerEvent(mouse) => {
+                let (x, y) = lock_state(state).map_pointer(mouse.x, mouse.y);
+                Some(ClientMsg::PointerEvent(x, y, mouse.buttons))
+            }
+            // The Mac takes text in its own pasteboard format, which reaches
+            // every text flavour; a ClientCutText reaches only the classic one.
+            X11Event::CopyText(text) | X11Event::ClipboardProvide(text) => {
+                Some(ClientMsg::Raw(apple_wire::clipboard_send_text(&text)))
+            }
+            // None of these are part of an Apple session: the clipboard has
+            // its own messages, a Mac does not resize to a client, and neither
+            // fences nor continuous updates were offered.
+            X11Event::ClipboardCaps
+            | X11Event::ClipboardRequest
+            | X11Event::ClipboardNotify
+            | X11Event::SetDesktopSize { .. }
+            | X11Event::EnableContinuousUpdates { .. }
+            | X11Event::Fence { .. } => None,
+        }
     }
 
     async fn input(&mut self, event: X11Event) -> Result<(), VncError> {
         if self.closed {
             return Err(VncError::ClientNotRunning);
+        }
+        if let Some(state) = self.apple.clone() {
+            if let Some(msg) = self.apple_message(&state, event) {
+                self.input_ch.send(msg).await?;
+            }
+            return Ok(());
         }
         let msg = match event {
             X11Event::Refresh => ClientMsg::FramebufferUpdateRequest(self.full_rect(), 1),
@@ -279,6 +469,7 @@ pub struct VncClient {
 }
 
 impl VncClient {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn new<S>(
         stream: S,
         shared: bool,
@@ -286,6 +477,7 @@ impl VncClient {
         encodings: Vec<VncEncoding>,
         quality: Option<u8>,
         compression: Option<u8>,
+        apple_key: Option<[u8; 16]>,
     ) -> Result<Self, VncError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -299,10 +491,17 @@ impl VncClient {
                     encodings,
                     quality,
                     compression,
+                    apple_key,
                 )
                 .await?,
             )),
         })
+    }
+
+    /// Whether this is a macOS Screen Sharing session.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn is_apple(&self) -> bool {
+        self.inner.lock().await.apple.is_some()
     }
 
     /// Send an event to the server.
@@ -366,8 +565,8 @@ where
     // | 4            | U32          | name-length                  |
     // | name-length  | U8 array     | name-string                  |
     // +--------------+--------------+------------------------------+
-    let screen_width = stream.read_u16().await?;
-    let screen_height = stream.read_u16().await?;
+    let (name, (screen_width, screen_height), pixel_format) =
+        read_server_init_fields(stream).await?;
     let mut send_our_pf = false;
 
     output_func(VncEvent::SetResolution(
@@ -375,22 +574,12 @@ where
     ))
     .await?;
 
-    let pixel_format = PixelFormat::read(stream).await?;
     if pf.is_none() {
         output_func(VncEvent::SetPixelFormat(pixel_format)).await?;
         let _ = pf.insert(pixel_format);
     } else {
         send_our_pf = true;
     }
-
-    // A 32-bit length is not permission to allocate: keep a plausible prefix and
-    // read past the rest so the stream stays aligned.
-    let name_len = stream.read_u32().await? as usize;
-    let keep = name_len.min(MAX_NAME);
-    let mut name_buf = vec![0_u8; keep];
-    stream.read_exact(&mut name_buf).await?;
-    discard(stream, name_len - keep).await?;
-    let name = String::from_utf8_lossy(&name_buf).into_owned();
 
     if send_our_pf {
         trace!("Send customized pixel format {:#?}", pf);
@@ -399,6 +588,28 @@ where
             .await?;
     }
     Ok((name, (screen_width, screen_height)))
+}
+
+/// The fields of `ServerInit`: desktop name, size and the server's own pixel
+/// format.
+async fn read_server_init_fields<S>(
+    stream: &mut S,
+) -> Result<(String, (u16, u16), PixelFormat), VncError>
+where
+    S: AsyncRead + Unpin,
+{
+    let screen_width = stream.read_u16().await?;
+    let screen_height = stream.read_u16().await?;
+    let pixel_format = PixelFormat::read(stream).await?;
+    // A 32-bit length is not permission to allocate: keep a plausible prefix and
+    // read past the rest so the stream stays aligned.
+    let name_len = stream.read_u32().await? as usize;
+    let keep = name_len.min(MAX_NAME);
+    let mut name_buf = vec![0_u8; keep];
+    stream.read_exact(&mut name_buf).await?;
+    discard(stream, name_len - keep).await?;
+    let name = String::from_utf8_lossy(&name_buf).into_owned();
+    Ok((name, (screen_width, screen_height), pixel_format))
 }
 
 /// Read and throw away `count` bytes, to stay aligned with the stream.
@@ -474,34 +685,180 @@ where
     })
 }
 
+#[cfg(test)]
 async fn read_loop<S, F, Fut>(
     stream: &mut S,
     pf: &PixelFormat,
     output_func: &F,
 ) -> Result<(), VncError>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncBufRead + Unpin,
+    F: Fn(VncEvent) -> Fut,
+    Fut: Future<Output = Result<(), VncError>>,
+{
+    read_loop_with(stream, pf, output_func, None).await
+}
+
+/// The bounding box of two rectangles.
+fn union(a: Option<Rect>, b: &Rect) -> Option<Rect> {
+    if b.width == 0 || b.height == 0 {
+        return a;
+    }
+    Some(match a {
+        None => *b,
+        Some(a) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = (a.x as u32 + a.width as u32).max(b.x as u32 + b.width as u32);
+            let y1 = (a.y as u32 + a.height as u32).max(b.y as u32 + b.height as u32);
+            Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0 as u32).min(u16::MAX as u32) as u16,
+                height: (y1 - y0 as u32).min(u16::MAX as u32) as u16,
+            }
+        }
+    })
+}
+
+/// Ask a Mac for the whole picture again and re-arm its pushed updates, which
+/// it needs after announcing its desktop and after every layout message.
+async fn apple_rearm(apple: &mut AppleReader, size: (u16, u16)) -> Result<(), VncError> {
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: size.0,
+        height: size.1,
+    };
+    lock_state(&apple.state).full_sent();
+    apple
+        .tx
+        .send(ClientMsg::FramebufferUpdateRequest(full, 0))
+        .await?;
+    apple
+        .tx
+        .send(ClientMsg::Raw(
+            apple_wire::auto_framebuffer_update(full).to_vec(),
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Handle one of Apple's own server messages, if the next one is. Returns
+/// false when it is an ordinary RFB message for [`ServerMsg::read`].
+async fn apple_server_message<S, F, Fut>(
+    stream: &mut S,
+    apple: &mut AppleReader,
+    output_func: &F,
+) -> Result<bool, VncError>
+where
+    S: AsyncBufRead + Unpin,
+    F: Fn(VncEvent) -> Fut,
+    Fut: Future<Output = Result<(), VncError>>,
+{
+    let ty = match stream.fill_buf().await?.first() {
+        Some(ty) => *ty,
+        None => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+    };
+    match ty {
+        // FramebufferUpdate, SetColourMapEntries, Bell, ServerCutText.
+        0..=3 => Ok(false),
+        apple_wire::server_msg::MISC_STATUS => {
+            stream.consume(1);
+            let cmd = apple_wire::read_misc_status(stream).await?;
+            match cmd {
+                apple_wire::misc::HEARTBEAT => {}
+                apple_wire::misc::CLIPBOARD_CHANGED if apple.clipboard => {
+                    apple
+                        .tx
+                        .send(ClientMsg::Raw(apple_wire::clipboard_fetch().to_vec()))
+                        .await?;
+                }
+                other => debug!(cmd = other, "MiscStatus from the Mac"),
+            }
+            Ok(true)
+        }
+        apple_wire::server_msg::CLIPBOARD_SEND => {
+            stream.consume(1);
+            if let Some(text) = apple_wire::read_clipboard(stream).await? {
+                output_func(VncEvent::Text(text)).await?;
+            }
+            Ok(true)
+        }
+        other => {
+            // Inside the record layer a record never holds two messages, and
+            // the buffered reader never holds more than one record, so the
+            // rest of this message is exactly what is buffered.
+            let n = stream.fill_buf().await?.len();
+            stream.consume(n);
+            debug!(
+                msg_type = other,
+                skipped = n,
+                "skipped an unknown Apple message"
+            );
+            Ok(true)
+        }
+    }
+}
+
+async fn read_loop_with<S, F, Fut>(
+    stream: &mut S,
+    pf: &PixelFormat,
+    output_func: &F,
+    mut apple: Option<&mut AppleReader>,
+) -> Result<(), VncError>
+where
+    S: AsyncBufRead + Unpin,
     F: Fn(VncEvent) -> Fut,
     Fut: Future<Output = Result<(), VncError>>,
 {
     let mut raw_decoder = codec::RawDecoder::new();
     let mut zrle_decoder = codec::ZrleDecoder::new();
+    let mut zlib_decoder = codec::ZlibDecoder::new();
     let mut tight_decoder = codec::TightDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
+    let mut framebuffer: Option<(u16, u16)> = None;
 
     loop {
+        if let Some(apple) = apple.as_deref_mut()
+            && apple_server_message(stream, apple, output_func).await?
+        {
+            continue;
+        }
         let server_msg = ServerMsg::read(stream).await?;
         trace!("Server message got: {:?}", server_msg);
         match server_msg {
             ServerMsg::FramebufferUpdate(rect_num) => {
+                // The bounding box of this update's pixels, which tells an Apple
+                // session whether this was the answer to a full request.
+                let mut damage: Option<Rect> = None;
                 for _ in 0..rect_num {
                     let rect = ImageRect::read(stream).await?;
+
+                    if apple.is_none()
+                        && matches!(
+                            rect.encoding,
+                            VncEncoding::AppleMediaAnnounce
+                                | VncEncoding::AppleRekey
+                                | VncEncoding::AppleCursor
+                                | VncEncoding::AppleDisplayLayout
+                                | VncEncoding::AppleVendorKeysyms
+                                | VncEncoding::AppleKeyboardInputSource
+                                | VncEncoding::AppleDeviceInfo
+                        )
+                    {
+                        return Err(VncError::General(format!(
+                            "server sent {:?} outside a macOS Screen Sharing session",
+                            rect.encoding
+                        )));
+                    }
 
                     match rect.encoding {
                         VncEncoding::Raw => {
                             raw_decoder
                                 .decode(pf, &rect.rect, stream, output_func)
                                 .await?;
+                            damage = union(damage, &rect.rect);
                         }
                         VncEncoding::CopyRect => {
                             let source_x = stream.read_u16().await?;
@@ -510,25 +867,51 @@ where
                             src_rect.x = source_x;
                             src_rect.y = source_y;
                             output_func(VncEvent::Copy(rect.rect, src_rect)).await?;
+                            damage = union(damage, &rect.rect);
                         }
                         VncEncoding::Tight => {
                             tight_decoder
                                 .decode(pf, &rect.rect, stream, output_func)
                                 .await?;
+                            damage = union(damage, &rect.rect);
                         }
                         VncEncoding::Zrle => {
                             zrle_decoder
                                 .decode(pf, &rect.rect, stream, output_func)
                                 .await?;
+                            damage = union(damage, &rect.rect);
+                        }
+                        VncEncoding::Zlib => {
+                            zlib_decoder
+                                .decode(pf, &rect.rect, stream, output_func)
+                                .await?;
+                            damage = union(damage, &rect.rect);
                         }
                         VncEncoding::CursorPseudo => {
                             cursor.decode(pf, &rect.rect, stream, output_func).await?;
                         }
                         VncEncoding::DesktopSizePseudo => {
-                            output_func(VncEvent::SetResolution(
-                                (rect.rect.width, rect.rect.height).into(),
-                            ))
-                            .await?;
+                            let size = (rect.rect.width, rect.rect.height);
+                            output_func(VncEvent::SetResolution(size.into())).await?;
+                            if let Some(apple) = apple.as_deref_mut() {
+                                let (first, changed) = {
+                                    let mut state = lock_state(&apple.state);
+                                    let changed = state.framebuffer != size;
+                                    state.framebuffer = size;
+                                    let first =
+                                        !std::mem::replace(&mut state.rearmed_after_announce, true);
+                                    (first, changed)
+                                };
+                                // A Mac answers the SetEncodings that opens the
+                                // session with this announcement before its screen
+                                // capture is ready, and drops the full request sent
+                                // with the opening. Asking again now gets the whole
+                                // picture every time (DeskVNC).
+                                if first || changed {
+                                    apple_rearm(apple, size).await?;
+                                }
+                            }
+                            framebuffer = Some(size);
                         }
                         VncEncoding::ExtendedDesktopSizePseudo => {
                             let layout = read_extended_desktop_size(stream, &rect.rect).await?;
@@ -564,7 +947,77 @@ where
                             )));
                         }
                         VncEncoding::LastRectPseudo => break,
+                        VncEncoding::AppleRekey => {
+                            let payload =
+                                apple::read_exact_vec(stream, apple::record::REKEY_LEN).await?;
+                            if let Some(apple) = apple.as_deref_mut() {
+                                // Before anything else is read: the next record is
+                                // sealed with the new key.
+                                apple.rekey.rekey(&payload)?;
+                            }
+                        }
+                        VncEncoding::AppleCursor => {
+                            if let Some(apple) = apple.as_deref_mut()
+                                && let Some(shape) = apple.cursors.read(stream, rect.rect).await?
+                            {
+                                output_func(VncEvent::SetCursor(
+                                    Rect {
+                                        x: shape.hotspot_x,
+                                        y: shape.hotspot_y,
+                                        width: shape.width,
+                                        height: shape.height,
+                                    },
+                                    shape.bgra,
+                                ))
+                                .await?;
+                            }
+                        }
+                        VncEncoding::AppleDisplayLayout => {
+                            let body =
+                                apple_wire::read_u16_prefixed(stream, "display layout").await?;
+                            let layout = apple_wire::parse_display_layout(&body)?;
+                            if let Some(apple) = apple.as_deref_mut() {
+                                let mut size = lock_state(&apple.state).framebuffer;
+                                if let Some((backing, logical)) = layout.sizes() {
+                                    info!(
+                                        ?backing,
+                                        ?logical,
+                                        displays = layout.displays.len(),
+                                        "Mac display layout"
+                                    );
+                                    {
+                                        let mut state = lock_state(&apple.state);
+                                        state.framebuffer = backing;
+                                        state.logical = Some(logical);
+                                    }
+                                    if framebuffer != Some(backing) {
+                                        output_func(VncEvent::SetResolution(backing.into()))
+                                            .await?;
+                                        framebuffer = Some(backing);
+                                    }
+                                    size = backing;
+                                }
+                                apple_rearm(apple, size).await?;
+                            }
+                        }
+                        VncEncoding::AppleKeyboardInputSource => {
+                            let body =
+                                apple_wire::read_u16_prefixed(stream, "keyboard input source")
+                                    .await?;
+                            let source = apple_wire::parse_input_source(&body)?;
+                            info!(layout = %source.id, secure = source.secure, "Mac keyboard input source");
+                        }
+                        VncEncoding::AppleDeviceInfo => {
+                            let model = apple_wire::read_device_info(stream).await?;
+                            info!(%model, "Mac device info");
+                        }
+                        VncEncoding::AppleVendorKeysyms | VncEncoding::AppleMediaAnnounce => {
+                            apple_wire::read_u16_prefixed(stream, "Apple metadata").await?;
+                        }
                     }
+                }
+                if let Some(apple) = apple.as_deref_mut() {
+                    lock_state(&apple.state).update_finished(damage);
                 }
                 // Tell the caller the update is complete, so it can ask for the
                 // next one instead of guessing on a timer.
@@ -611,6 +1064,13 @@ where
 {
     while let Some(msg) = input_ch.recv().await {
         if let Err(err) = msg.write(&mut writer).await {
+            error!("failed to send a message to the server: {err:?}");
+            break;
+        }
+        // Inside Apple's record layer a sealed record may still be partly in
+        // the stream's own buffer when the write returns; it goes on the next
+        // write or a flush, and there may not be a next write for a while.
+        if let Err(err) = writer.flush().await {
             error!("failed to send a message to the server: {err:?}");
             break;
         }
@@ -1095,6 +1555,7 @@ mod tests {
             true,
             Some(PixelFormat::bgra()),
             vec![VncEncoding::Raw, VncEncoding::ExtendedClipboardPseudo],
+            None,
             None,
             None,
         )

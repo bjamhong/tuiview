@@ -18,6 +18,14 @@ pub(super) enum SecurityType {
     GtkVncSasl = 20,
     Md5Hash = 21,
     ColinDeanXvp = 22,
+    /// Apple's Diffie-Hellman login. Protects the password only; not used.
+    AppleDh = 30,
+    /// Apple's SRP login inside an RSA envelope, with a host key to pin.
+    AppleRsaSrp = 33,
+    /// Apple's Kerberos login. Not used.
+    AppleKerberos = 35,
+    /// Apple's SRP login in clear.
+    AppleSrp = 36,
 }
 
 impl TryFrom<u8> for SecurityType {
@@ -41,6 +49,10 @@ impl TryFrom<u8> for SecurityType {
             20 => Ok(SecurityType::GtkVncSasl),
             21 => Ok(SecurityType::Md5Hash),
             22 => Ok(SecurityType::ColinDeanXvp),
+            30 => Ok(SecurityType::AppleDh),
+            33 => Ok(SecurityType::AppleRsaSrp),
+            35 => Ok(SecurityType::AppleKerberos),
+            36 => Ok(SecurityType::AppleSrp),
             invalid => Err(VncError::InvalidSecurityType(invalid)),
         }
     }
@@ -87,7 +99,13 @@ impl SecurityType {
                 }
                 let mut sec_types = vec![];
                 for _ in 0..num {
-                    sec_types.push(reader.read_u8().await?.try_into()?);
+                    // A type we do not know is not a reason to give up on the ones
+                    // we do: servers list several and the client picks one.
+                    let raw = reader.read_u8().await?;
+                    match SecurityType::try_from(raw) {
+                        Ok(t) => sec_types.push(t),
+                        Err(_) => tracing::debug!("server offers unknown security type {raw}"),
+                    }
                 }
                 tracing::trace!("Server supported security type: {:?}", sec_types);
                 Ok(sec_types)
@@ -255,14 +273,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_type_in_the_list_is_refused() {
+    async fn an_unknown_type_in_the_list_is_skipped_not_fatal() {
+        // Servers list several types and the client picks one. Refusing the whole
+        // list over one unknown entry is what stopped this client talking to a Mac,
+        // which lists Kerberos beside the logins it can use.
         let bytes = [2u8, 1, 99];
 
         let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB38).await;
 
-        assert!(
-            matches!(result, Err(VncError::InvalidSecurityType(99))),
-            "{result:?}"
+        assert_eq!(result.unwrap(), vec![SecurityType::None]);
+    }
+
+    #[tokio::test]
+    async fn a_macs_offer_reads_as_apples_four_types() {
+        // What mini (macOS 15.6) offered on November 11, 2026.
+        let bytes = [4u8, 30, 33, 36, 35];
+
+        let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB38).await;
+
+        assert_eq!(
+            result.unwrap(),
+            vec![
+                SecurityType::AppleDh,
+                SecurityType::AppleRsaSrp,
+                SecurityType::AppleSrp,
+                SecurityType::AppleKerberos
+            ]
         );
     }
 

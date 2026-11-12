@@ -10,6 +10,9 @@ pub enum VncEncoding {
     CopyRect = 1,
     // Rre = 2,
     // Hextile = 5,
+    /// zlib-deflated raw pixels, one stream for the whole session. What macOS
+    /// Screen Sharing sends by preference.
+    Zlib = 6,
     Tight = 7,
     // Trle = 15 is deliberately absent; see the note in this module's parent.
     Zrle = 16,
@@ -35,6 +38,15 @@ pub enum VncEncoding {
     ///
     /// 0xc0a1e5ce, which is negative as an `i32` like every other pseudo-encoding.
     ExtendedClipboardPseudo = -1_063_131_698,
+    /// macOS Screen Sharing's out-of-band rectangles, each with a layout of its
+    /// own (see `rfb::apple::wire`). Only ever asked for in an Apple session.
+    AppleMediaAnnounce = 0x3f2,
+    AppleRekey = 0x44f,
+    AppleCursor = 0x450,
+    AppleDisplayLayout = 0x451,
+    AppleVendorKeysyms = 0x453,
+    AppleKeyboardInputSource = 0x455,
+    AppleDeviceInfo = 0x456,
 }
 
 /// Encoding numbers for the quality and compression hints.
@@ -99,6 +111,7 @@ impl TryFrom<u32> for VncEncoding {
         match num as i32 {
             0 => Ok(VncEncoding::Raw),
             1 => Ok(VncEncoding::CopyRect),
+            6 => Ok(VncEncoding::Zlib),
             7 => Ok(VncEncoding::Tight),
             16 => Ok(VncEncoding::Zrle),
             -239 => Ok(VncEncoding::CursorPseudo),
@@ -109,6 +122,13 @@ impl TryFrom<u32> for VncEncoding {
             -312 => Ok(VncEncoding::FencePseudo),
             -313 => Ok(VncEncoding::ContinuousUpdatesPseudo),
             -1_063_131_698 => Ok(VncEncoding::ExtendedClipboardPseudo),
+            0x3f2 => Ok(VncEncoding::AppleMediaAnnounce),
+            0x44f => Ok(VncEncoding::AppleRekey),
+            0x450 => Ok(VncEncoding::AppleCursor),
+            0x451 => Ok(VncEncoding::AppleDisplayLayout),
+            0x453 => Ok(VncEncoding::AppleVendorKeysyms),
+            0x455 => Ok(VncEncoding::AppleKeyboardInputSource),
+            0x456 => Ok(VncEncoding::AppleDeviceInfo),
             other => Err(UnknownEncoding(other)),
         }
     }
@@ -156,14 +176,8 @@ impl From<VncVersion> for &[u8; 12] {
 }
 
 impl VncVersion {
-    pub(crate) async fn read<S>(reader: &mut S) -> Result<Self, VncError>
-    where
-        S: AsyncRead + Unpin,
-    {
-        let mut buffer = [0_u8; 12];
-        reader.read_exact(&mut buffer).await?;
-        Ok(buffer.into())
-    }
+    // Reading is done by the connector, which has to see the raw banner to
+    // recognise a Mac's 3.889.
 
     pub(crate) async fn write<S>(self, writer: &mut S) -> Result<(), VncError>
     where
