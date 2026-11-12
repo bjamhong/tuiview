@@ -1,0 +1,59 @@
+# Latency and frame rate: what limits them
+
+A running list of where time goes in a macOS Screen Sharing session and what could be
+done about it. Nothing here is implemented yet. Each idea says whether the limit is
+Apple's protocol or tuiview's own code, and how to check it before working on it.
+
+`Ctrl+A` then `c` shows tuiview's statistics while connected: frames per second, bytes
+per frame, the round trip, and the server's delivery time. Use it before and after any
+change.
+
+## Measured (2026-11-12, MacBook to mini on macOS 15.6)
+
+- **The network is not the bottleneck.** `tailscale ping` reaches mini directly over the
+  home network (`via <LAN address>:41641`) in about 5 ms, and plain ping on the LAN says
+  the same.
+- **A frame costs 46-61 ms**, from tuiview's request to the end of mini's update, as the
+  status line showed. With 5 ms of network, most of it is mini encoding and sending the
+  update, and tuiview decoding it.
+
+## Apple's protocol
+
+1. **Pulled, not pushed (protocol).** A Mac keeps one update request at a time, and
+   DeskVNC found it pushes nothing after AutoFrameBufferUpdate while the viewer shares the
+   Mac's real displays. So every frame costs a round trip plus encoding. tuiview now gives
+   the Mac a virtual display (SetDisplayConfiguration), which is the case DeskVNC did not
+   observe. **Check:** log whether updates arrive without a request after the opening; if
+   they do, stop pulling and save a round trip per frame.
+2. **Lossless zlib only (protocol, on our path).** The session asks for Zlib, ZRLE,
+   CopyRect and Raw, all lossless, so the Mac's encoding cost grows with every changed
+   pixel. Apple's own viewer has other encodings (Open Screen Sharing has a decoder for
+   one it calls MVS). **Check:** what Apple's viewer negotiates in standard mode, and
+   whether the Mac then encodes faster.
+3. **High Performance mode (protocol).** Apple's fast path: HEVC or H.264 video over
+   SRTP/UDP at 30 or 60 fps, with virtual displays, for Apple silicon Macs on macOS 14 or
+   later. This is the biggest possible win and the biggest job: media negotiation,
+   SRTP, a VideoToolbox decoder, and UDP ports 5900-5902 open between the Macs. Open
+   Screen Sharing implements it (GPL; read it for the protocol, don't copy it).
+
+## tuiview and the terminal
+
+4. **How frames reach the terminal (implementation).** desktui measured a full 1600x832
+   update at 14 ms through base64 and zlib, against 1.6 ms through shared memory (`t=s`).
+   Rex is a server with separate app clients, so shared memory may not be available, or
+   may not reach the app. **Check:** which transfer the probe picks in Rex (log), and the
+   frame time in Rex against Ghostty on the same session.
+5. **Rex's own image path (terminal).** Image data goes from the Rex server to the Rex
+   app. Its cost is unknown. **Check:** same session, same pane size, Rex against Ghostty.
+6. **Display size (both).** A pane-sized virtual display is fewer pixels than mini's
+   1920x1080, so less to encode and send. A Retina (HiDPI) display would be four times the
+   pixels: sharper, slower.
+7. **Decode and compose on one thread (implementation).** zlib inflation, colour packing
+   and tile composition run on the reader and render paths. **Check:** a profile during a
+   busy screen; parallelise tile packing if it dominates.
+8. **Waiting for a full picture after a resize (implementation).** Incremental requests
+   are held back until the Mac's answer to a full request arrives (at most 4 s), so the
+   screen pauses briefly after each resize. A Mac that answers the full request promptly
+   makes this invisible; one that doesn't makes it visible.
+9. **The pointer is already local.** tuiview draws the cursor itself, so pointer
+   movement does not wait for frames.
