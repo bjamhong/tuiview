@@ -142,8 +142,9 @@ tuiview vnc://mac@mini.local --any-network
 tuiview mac@mini --view-only           # look, don't touch
 ```
 
-`Ctrl+A` then `p` opens the menu, `q` quits; the **−** and **+** in the status line
-zoom, and its `ctrl+a p` opens the menu, which on a phone (Rex's app) is the way in
+`Ctrl+A` then `p` opens the menu, `q` quits. The status line shows how many pictures
+arrived in the last second and the round trip; its **−** and **+** zoom, and its
+`ctrl+a p` opens the menu, which on a phone (Rex's app) is the way in
 since a tap arrives as a click. See
 [UPSTREAM-README.md](UPSTREAM-README.md#keys) for the rest.
 

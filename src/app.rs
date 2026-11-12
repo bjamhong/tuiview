@@ -55,6 +55,15 @@ impl FpsMeter {
         }
     }
 
+    /// Frames counted in the last second, as of now: unlike [`FpsMeter::fps`], it falls
+    /// to zero when they stop coming.
+    pub fn last_second(&self) -> usize {
+        self.samples
+            .iter()
+            .filter(|at| at.elapsed() <= Duration::from_secs(1))
+            .count()
+    }
+
     pub fn fps(&self) -> f64 {
         match (self.samples.front(), self.samples.back()) {
             (Some(&a), Some(&b)) if self.samples.len() > 1 => {

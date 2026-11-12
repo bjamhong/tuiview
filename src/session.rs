@@ -548,7 +548,9 @@ impl<B: Backend> Session<B> {
                 // frames arriving unbidden there is no pair, and the latency probe
                 // measures it instead.
                 if self.awaiting_update && !self.pushed_frames {
-                    self.rtt = Some(self.requested_at.elapsed());
+                    let rtt = self.requested_at.elapsed();
+                    self.rtt = Some(rtt);
+                    self.tally.slowest = self.tally.slowest.max(rtt);
                 }
                 self.awaiting_update = false;
                 // The first frame is also the answer to our capability probe: a
@@ -1572,10 +1574,11 @@ impl<B: Backend> Session<B> {
         // listed in. It keeps the ink when the statistics crowd the words out.
         // Lower case, as the menu writes its shortcuts: the two should read alike.
         let key = format!("ctrl+{} p", self.input.prefix());
-        let (figures, label) = if self.show_stats {
+        let (fps, figures, label) = if self.show_stats {
             // Ours, then theirs. An update rate far below the frame rate is a server that
             // cannot keep up, and no amount of work on this side will move it.
             (
+                String::new(),
                 format!(
                     "{:>5.1} fps  {:>3} tiles  {:>6}/f  {:>5.1} up/s  {:>6} /up  \
                      {:>5.2} MP  {:>6} rtt  {} dropped  ",
@@ -1592,6 +1595,9 @@ impl<B: Backend> Session<B> {
             )
         } else {
             (
+                // Pictures from the remote in the last second, which is what moves
+                // on screen: zero on a still one, however often the bar repaints.
+                format!("{:>2} fps  ", self.updates.last_second()),
                 format!("{:>6}  ", format_rtt(self.rtt)),
                 " commands ".into(),
             )
@@ -1614,12 +1620,23 @@ impl<B: Backend> Session<B> {
         // tap on the status line arrives as a click. The menu's binding is a button too.
         //
         // A line too narrow for everything sheds, in order: the word after the menu's
-        // key, the figures, the sizes, and then the end of the name. A phone held upright
-        // keeps the buttons, which are its only way to zoom.
-        let (level, name) = status_fit(cols, &name, &rest, cmd, &zoom, &figures, &key, &label);
+        // key, the sizes, the round trip, the frame rate, and then the end of the name. A
+        // phone held upright keeps the buttons, which are its only way to zoom, and the
+        // frame rate.
+        let parts = StatusParts {
+            name: &name,
+            sizes: &rest,
+            cmd,
+            zoom: &zoom,
+            fps: &fps,
+            figures: &figures,
+            key: &key,
+            label: &label,
+        };
+        let (level, name) = parts.fit(cols);
 
         let mut left = vec![ink.bright(&name)];
-        if level < 3 {
+        if level < 2 {
             left.push(ink.text(&rest));
         }
         if !cmd.is_empty() {
@@ -1630,16 +1647,18 @@ impl<B: Backend> Session<B> {
             ink.text(&zoom),
             ink.bright(" + "),
             ink.text("  "),
-            ink.text(if level < 2 { &figures } else { "" }),
+            ink.text(if level < 4 { &fps } else { "" }),
+            ink.text(if level < 3 { &figures } else { "" }),
             ink.bright(&key),
             ink.text(if level < 1 { &label } else { " " }),
         ];
         let width =
             |spans: &[ratatui::text::Span]| -> u16 { spans.iter().map(|s| s.width() as u16).sum() };
-        let targets: [Option<Command>; 7] = [
+        let targets: [Option<Command>; 8] = [
             Some(Command::Zoom(-1)),
             None,
             Some(Command::Zoom(1)),
+            None,
             None,
             None,
             Some(Command::Menu),
@@ -1796,42 +1815,50 @@ impl<B: Backend> Session<B> {
 /// Dashes rather than a zero or a stale figure: an unmeasured latency is not a fast
 /// one, and the old code showed the age of the last request it happened to send, which
 /// only ever grew.
-/// How much of the status line fits in `cols` columns: the level of [`Session::render_status`]
-/// to shed to, from 0 (all of it) to 3 (name, buttons and the menu's key), and the name as
-/// it fits there.
-#[allow(clippy::too_many_arguments)]
-fn status_fit(
-    cols: u16,
-    name: &str,
-    rest: &str,
-    cmd: &str,
-    zoom: &str,
-    figures: &str,
-    key: &str,
-    label: &str,
-) -> (u8, String) {
-    let w = |text: &str| ratatui::text::Span::raw(text).width() as u16;
-    let buttons = w(" − ") + w(zoom) + w(" + ") + w("  ") + w(key);
-    let right_w = |level: u8| {
-        buttons + if level < 2 { w(figures) } else { 0 } + if level < 1 { w(label) } else { w(" ") }
-    };
-    let left_w = |level: u8, name: u16| name + if level < 3 { w(rest) } else { 0 } + w(cmd);
-    let fits = |level: u8| left_w(level, w(name)) + right_w(level) < cols;
-    let level = (0..=3).find(|&level| fits(level)).unwrap_or(3);
-    if fits(level) {
-        return (level, name.to_string());
-    }
-    // Still too wide: as much of the name as leaves room.
-    let room = cols.saturating_sub(right_w(3) + left_w(3, 0) + 1);
-    let mut short = String::new();
-    for c in name.chars() {
-        short.push(c);
-        if w(&short) > room {
-            short.pop();
-            break;
+/// The pieces of the status line that can be left out when it is too narrow.
+struct StatusParts<'a> {
+    name: &'a str,
+    sizes: &'a str,
+    cmd: &'a str,
+    zoom: &'a str,
+    fps: &'a str,
+    figures: &'a str,
+    key: &'a str,
+    label: &'a str,
+}
+
+impl StatusParts<'_> {
+    /// How much fits in `cols` columns: the level of [`Session::render_status`] to shed
+    /// to, from 0 (all of it) to 4 (name, buttons and the menu's key), and the name as it
+    /// fits there.
+    fn fit(&self, cols: u16) -> (u8, String) {
+        let w = |text: &str| ratatui::text::Span::raw(text).width() as u16;
+        let buttons = w(" − ") + w(self.zoom) + w(" + ") + w("  ") + w(self.key);
+        let right_w = |level: u8| {
+            buttons
+                + if level < 4 { w(self.fps) } else { 0 }
+                + if level < 3 { w(self.figures) } else { 0 }
+                + if level < 1 { w(self.label) } else { w(" ") }
+        };
+        let left_w =
+            |level: u8, name: u16| name + if level < 2 { w(self.sizes) } else { 0 } + w(self.cmd);
+        let fits = |level: u8| left_w(level, w(self.name)) + right_w(level) < cols;
+        let level = (0..=4).find(|&level| fits(level)).unwrap_or(4);
+        if fits(level) {
+            return (level, self.name.to_string());
         }
+        // Still too wide: as much of the name as leaves room.
+        let room = cols.saturating_sub(right_w(4) + left_w(4, 0) + 1);
+        let mut short = String::new();
+        for c in self.name.chars() {
+            short.push(c);
+            if w(&short) > room {
+                short.pop();
+                break;
+            }
+        }
+        (4, short)
     }
-    (3, short)
 }
 
 fn frame_time(fps: u32) -> Duration {
@@ -1868,6 +1895,9 @@ struct Tally {
     pixels: u64,
     updates: u64,
     update_pixels: u64,
+    /// The longest a requested update took to arrive: a stall shows here and not in a
+    /// rate.
+    slowest: Duration,
 }
 
 impl Tally {
@@ -1879,6 +1909,7 @@ impl Tally {
             pixels: 0,
             updates: 0,
             update_pixels: 0,
+            slowest: Duration::ZERO,
         }
     }
 
@@ -1897,7 +1928,8 @@ impl Tally {
         let secs = self.since.elapsed().as_secs_f64();
         tracing::info!(
             "last {secs:.0} s{}: {} frames with pictures ({:.1}/s), {} tiles, {:.1} MB of \
-             pixels to the terminal ({:.2} MB/s); {} updates from the server, {:.1} MP",
+             pixels to the terminal ({:.2} MB/s); {} updates from the server, {:.1} MP, \
+             slowest {} ms",
             if handheld { " on a phone" } else { "" },
             self.frames,
             self.frames as f64 / secs,
@@ -1906,6 +1938,7 @@ impl Tally {
             self.pixels as f64 * 3.0 / 1e6 / secs,
             self.updates,
             self.update_pixels as f64 / 1e6,
+            self.slowest.as_millis(),
         );
     }
 }
@@ -2020,23 +2053,26 @@ mod tests {
     #[test]
     fn a_narrow_status_line_keeps_the_zoom_buttons_and_drops_the_sizes() {
         let fit = |cols| {
-            status_fit(
-                cols,
-                " Office Mac mini",
-                "  552x984 -> 1104x1968  scaled",
-                "",
-                "200%",
-                "  24ms  ",
-                "ctrl+a p",
-                " commands ",
-            )
+            StatusParts {
+                name: " Office Mac mini",
+                sizes: "  552x984 -> 1104x1968  scaled",
+                cmd: "",
+                zoom: "200%",
+                fps: "31 fps  ",
+                figures: "  24ms  ",
+                key: "ctrl+a p",
+                label: " commands ",
+            }
+            .fit(cols)
         };
         assert_eq!(fit(120), (0, " Office Mac mini".to_string()));
-        // A phone held upright, 49 columns: the sizes go, the buttons stay.
+        // A phone held upright, 49 columns: the sizes and the round trip go, the
+        // buttons and the frame rate stay.
         assert_eq!(fit(49), (3, " Office Mac mini".to_string()));
-        // Narrower still: the name is cut short rather than the buttons dropped.
+        // Narrower: the frame rate goes too, then the name is cut short.
+        assert_eq!(fit(40), (4, " Office Mac mini".to_string()));
         let (level, name) = fit(28);
-        assert_eq!(level, 3);
+        assert_eq!(level, 4);
         assert_eq!(name, " Offic");
     }
 
