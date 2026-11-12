@@ -403,6 +403,24 @@ fn print_caps(caps: &caps::Caps, metrics: &Metrics) {
             "   [multi-tile frames may tear]"
         }
     );
+    println!(
+        "  kitty keyboard       {}{}",
+        yes_no(caps.kitty_keyboard),
+        if caps.kitty_keyboard {
+            ""
+        } else {
+            "   [a key release is made up after each press]"
+        }
+    );
+    println!(
+        "  shared memory (t=s)  {}{}",
+        yes_no(caps.shm_graphics),
+        if caps.shm_graphics {
+            ""
+        } else {
+            "   [frames go through base64 and zlib]"
+        }
+    );
     println!();
     println!("geometry");
     println!(
