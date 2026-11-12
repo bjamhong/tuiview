@@ -26,7 +26,7 @@ use crate::remote::{
     Update,
 };
 use crate::render::framebuffer::Framebuffer;
-use crate::render::{FrameStats, Layout, Rect, Renderer};
+use crate::render::{FrameStats, Layout, Rect, Renderer, magnified_size};
 use crate::term::caps::Caps;
 use crate::term::input::{Command, InputMapper, KeyOutcome, LockState};
 use crate::term::writer::{Busy, FrameWriter};
@@ -268,6 +268,10 @@ struct Session<B: Backend> {
     /// How big the remote interface looks, in percent. The size asked of the server
     /// is the terminal's divided by this, and the result is scaled to fit.
     zoom: u16,
+    /// The zoom to use on a computer and on a phone or tablet, each kept while the other
+    /// is in use; `zoom` is whichever applies now.
+    desktop_zoom: u16,
+    handheld_zoom: u16,
     pan: (u32, u32),
     remote: (u16, u16),
     screens: Vec<ScreenInfo>,
@@ -410,6 +414,8 @@ impl<B: Backend> Session<B> {
             server_name,
             mode: args.scale,
             zoom: args.zoom,
+            desktop_zoom: args.zoom,
+            handheld_zoom: args.phone_zoom,
             pan: (0, 0),
             remote,
             screens: Vec::new(),
@@ -472,7 +478,7 @@ impl<B: Backend> Session<B> {
                 ticker = render_tick(self.frame_time);
             }
             tokio::select! {
-                Some(shown_on) = next_device(&mut device) => self.on_device(shown_on),
+                Some(shown_on) = next_device(&mut device) => self.on_device(shown_on).await?,
                 update = self.backend.recv() => match update {
                     Ok(update) => self.on_update(update).await?,
                     Err(err) => {
@@ -767,10 +773,31 @@ impl<B: Backend> Session<B> {
     /// dimensions, and asking for something they will only approximate wastes a
     /// round trip.
     fn target_size(&self) -> (u16, u16) {
+        if let Some(factor) = self.magnify() {
+            // A size the terminal can enlarge to whole cells, so it can do the enlarging.
+            let (w, h) = magnified_size(
+                u32::from(self.metrics.cols),
+                u32::from(self.metrics.image_rows()),
+                self.metrics.cell_w.max(1),
+                self.metrics.cell_h.max(1),
+                factor,
+            );
+            let clamp = |v: u32| v.clamp(2, u32::from(u16::MAX)) as u16;
+            return (clamp(w), clamp(h));
+        }
         let (w, h) = self.metrics.image_area();
         let zoom = u32::from(self.zoom.max(1));
         let scaled = |v: u32| ((v * 100 / zoom).clamp(2, u32::from(u16::MAX)) as u16) & !1;
         (scaled(w), scaled(h))
+    }
+
+    /// How many times the terminal enlarges the picture: the zoom, when it is a whole
+    /// multiple of 100% above it and the remote is being sized to match. Only then is
+    /// the remote's picture a whole number of terminal pixels per pixel; anything else
+    /// is resampled here.
+    fn magnify(&self) -> Option<u32> {
+        (self.mode == ScaleMode::Native && self.zoom >= 200 && self.zoom.is_multiple_of(100))
+            .then(|| u32::from(self.zoom / 100))
     }
 
     /// The mode the picture is laid out in. Native at any zoom but 100% asks for a
@@ -814,7 +841,18 @@ impl<B: Backend> Session<B> {
             self.set_note("zoom needs a server that can resize; this one cannot".into());
             return Ok(());
         }
-        self.zoom = next;
+        if self.handheld {
+            self.handheld_zoom = next;
+        } else {
+            self.desktop_zoom = next;
+        }
+        self.apply_zoom(next).await?;
+        self.set_note(format!("zoom {next}%"));
+        Ok(())
+    }
+
+    async fn apply_zoom(&mut self, zoom: u16) -> Result<()> {
+        self.zoom = zoom;
         self.mode = ScaleMode::Native;
         self.pan = (0, 0);
         self.requested_size = None;
@@ -828,7 +866,6 @@ impl<B: Backend> Session<B> {
             }
             self.ask_for_native_size_when_settled().await?;
         }
-        self.set_note(format!("zoom {next}%"));
         Ok(())
     }
 
@@ -1553,23 +1590,40 @@ impl<B: Backend> Session<B> {
         // colour the menu picks things out with, so the light and the box it is about
         // read as the same idea.
         let ink = self.theme.palette();
-        let mut left = vec![ink.bright(&name), ink.text(&rest)];
-        if self.input.is_armed() {
-            left.push(ink.accent("  ● CMD"));
-        }
+        let cmd = if self.input.is_armed() {
+            "  ● CMD"
+        } else {
+            ""
+        };
+        let zoom = format!("{}%", self.zoom);
+        let cols = self.metrics.cols;
 
         // Zoom as buttons as well as keys: on a phone there is no Ctrl+A to press, but a
         // tap on the status line arrives as a click. The menu's binding is a button too.
-        let zoom = format!("{}%", self.zoom);
+        //
+        // A line too narrow for everything sheds, in order: the word after the menu's
+        // key, the figures, the sizes, and then the end of the name. A phone held upright
+        // keeps the buttons, which are its only way to zoom.
+        let (level, name) = status_fit(cols, &name, &rest, cmd, &zoom, &figures, &key, &label);
+
+        let mut left = vec![ink.bright(&name)];
+        if level < 3 {
+            left.push(ink.text(&rest));
+        }
+        if !cmd.is_empty() {
+            left.push(ink.accent(cmd));
+        }
         let right = vec![
             ink.bright(" − "),
             ink.text(&zoom),
             ink.bright(" + "),
             ink.text("  "),
-            ink.text(&figures),
+            ink.text(if level < 2 { &figures } else { "" }),
             ink.bright(&key),
-            ink.text(&label),
+            ink.text(if level < 1 { &label } else { " " }),
         ];
+        let width =
+            |spans: &[ratatui::text::Span]| -> u16 { spans.iter().map(|s| s.width() as u16).sum() };
         let targets: [Option<Command>; 7] = [
             Some(Command::Zoom(-1)),
             None,
@@ -1579,12 +1633,10 @@ impl<B: Backend> Session<B> {
             Some(Command::Menu),
             Some(Command::Menu),
         ];
-        let width =
-            |spans: &[ratatui::text::Span]| -> u16 { spans.iter().map(|s| s.width() as u16).sum() };
         let (left_w, right_w) = (width(&left), width(&right));
         self.status_targets.clear();
-        if left_w + right_w < self.metrics.cols {
-            let mut col = self.metrics.cols - right_w;
+        if left_w + right_w < cols {
+            let mut col = cols - right_w;
             for (span, target) in right.iter().zip(targets) {
                 let w = span.width() as u16;
                 if let Some(cmd) = target {
@@ -1605,6 +1657,10 @@ impl<B: Backend> Session<B> {
             u32::from(self.remote.1),
             self.pan,
         );
+        let layout = match self.magnify().and_then(|factor| layout.magnified(factor)) {
+            Some(magnified) => magnified,
+            None => layout,
+        };
         let cleanup = self.renderer.relayout(layout);
         // The pointer is placed against the terminal's grid, which has just changed under
         // it. Its screen position has not, so put it back where it actually is.
@@ -1619,37 +1675,47 @@ impl<B: Backend> Session<B> {
         self.pending_cleanup.extend_from_slice(&cleanup);
     }
 
-    /// The pane moved to another device: a phone or tablet gets `--phone-fps`, anything
-    /// else `--fps`. An unknown device changes nothing.
-    fn on_device(&mut self, shown_on: Device) {
-        let Some(handheld_frame_time) = self.handheld_frame_time else {
-            return;
-        };
+    /// The pane moved to another device. A phone or tablet gets `--phone-fps` and its own
+    /// zoom (`--phone-zoom` to begin with), a computer `--fps` and its own; an unknown
+    /// device changes nothing.
+    async fn on_device(&mut self, shown_on: Device) -> Result<()> {
         let handheld = match &shown_on {
             Device::Handheld { .. } => true,
             Device::Desktop => false,
-            Device::Unknown => return,
+            Device::Unknown => return Ok(()),
         };
         if handheld == self.handheld {
-            return;
+            return Ok(());
         }
         self.handheld = handheld;
-        self.frame_time = if handheld {
-            handheld_frame_time
-        } else {
-            self.desktop_frame_time
+        self.frame_time = match self.handheld_frame_time {
+            Some(frame_time) if handheld => frame_time,
+            _ => self.desktop_frame_time,
         };
         self.retime = true;
+
+        let zoom = if handheld {
+            self.handheld_zoom
+        } else {
+            self.desktop_zoom
+        };
+        let resizable = !matches!(self.resize, Resize::Unsupported | Resize::Refused(_));
+        if zoom != self.zoom && resizable {
+            self.apply_zoom(zoom).await?;
+        }
+
         let fps = (1.0 / self.frame_time.as_secs_f64()).round();
         let note = match shown_on {
             Device::Handheld { label } => format!(
-                "on {}: {fps} fps, to save data",
-                label.as_deref().unwrap_or("a phone")
+                "on {}: {fps} fps, zoom {}%",
+                label.as_deref().unwrap_or("a phone"),
+                self.zoom
             ),
-            _ => format!("back on a computer: {fps} fps"),
+            _ => format!("on a computer: {fps} fps, zoom {}%", self.zoom),
         };
         tracing::info!("{note}");
         self.set_note(note);
+        Ok(())
     }
 
     async fn send(&self, input: Input) -> Result<()> {
@@ -1718,6 +1784,44 @@ impl<B: Backend> Session<B> {
 /// Dashes rather than a zero or a stale figure: an unmeasured latency is not a fast
 /// one, and the old code showed the age of the last request it happened to send, which
 /// only ever grew.
+/// How much of the status line fits in `cols` columns: the level of [`Session::render_status`]
+/// to shed to, from 0 (all of it) to 3 (name, buttons and the menu's key), and the name as
+/// it fits there.
+#[allow(clippy::too_many_arguments)]
+fn status_fit(
+    cols: u16,
+    name: &str,
+    rest: &str,
+    cmd: &str,
+    zoom: &str,
+    figures: &str,
+    key: &str,
+    label: &str,
+) -> (u8, String) {
+    let w = |text: &str| ratatui::text::Span::raw(text).width() as u16;
+    let buttons = w(" − ") + w(zoom) + w(" + ") + w("  ") + w(key);
+    let right_w = |level: u8| {
+        buttons + if level < 2 { w(figures) } else { 0 } + if level < 1 { w(label) } else { w(" ") }
+    };
+    let left_w = |level: u8, name: u16| name + if level < 3 { w(rest) } else { 0 } + w(cmd);
+    let fits = |level: u8| left_w(level, w(name)) + right_w(level) < cols;
+    let level = (0..=3).find(|&level| fits(level)).unwrap_or(3);
+    if fits(level) {
+        return (level, name.to_string());
+    }
+    // Still too wide: as much of the name as leaves room.
+    let room = cols.saturating_sub(right_w(3) + left_w(3, 0) + 1);
+    let mut short = String::new();
+    for c in name.chars() {
+        short.push(c);
+        if w(&short) > room {
+            short.pop();
+            break;
+        }
+    }
+    (3, short)
+}
+
 fn frame_time(fps: u32) -> Duration {
     Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
 }
@@ -1901,6 +2005,29 @@ mod tests {
     /// Greyscale on purpose: it is the case that would come back one byte per
     /// pixel if the output colour space were left to the decoder's judgement, and
     /// the framebuffer expects three.
+    #[test]
+    fn a_narrow_status_line_keeps_the_zoom_buttons_and_drops_the_sizes() {
+        let fit = |cols| {
+            status_fit(
+                cols,
+                " Office Mac mini",
+                "  552x984 -> 1104x1968  scaled",
+                "",
+                "200%",
+                "  24ms  ",
+                "ctrl+a p",
+                " commands ",
+            )
+        };
+        assert_eq!(fit(120), (0, " Office Mac mini".to_string()));
+        // A phone held upright, 49 columns: the sizes go, the buttons stay.
+        assert_eq!(fit(49), (3, " Office Mac mini".to_string()));
+        // Narrower still: the name is cut short rather than the buttons dropped.
+        let (level, name) = fit(28);
+        assert_eq!(level, 3);
+        assert_eq!(name, " Offic");
+    }
+
     const GREY_8X8: &[u8] = include_bytes!("../tests/fixtures/grey8x8.jpg");
 
     #[test]

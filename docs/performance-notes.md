@@ -22,7 +22,10 @@ change.
   Mac answered; pausing tuiview dropped it to about 2.5 KB/s, so it is all picture. Rex
   sends roughly a third of the raw RGB tuiview hands it. Capping the phone at 10 fps
   brought it to about 3 MB/s, and skipping pixels that did not change to about
-  2.2 MB/s, with about 18 tiles (15% of a 1120x1976 screen) changing in every frame.
+  2.2 MB/s, with about 18 tiles (15% of a 1120x1976 screen) changing in every frame:
+  an animated web page. Zooming the phone to 200% with the terminal doing the enlarging
+  (a 552x984 Mac display for a 1127x1980-pixel pane) brought the same page to about
+  0.36 MB/s.
 
 ## Apple's protocol
 

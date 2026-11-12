@@ -115,6 +115,36 @@ pub struct Layout {
     pub area_h: u32,
     /// Destination pixels per source pixel.
     pub scale: f64,
+    /// How many times the terminal enlarges the tiles it is sent, or 1 when they are sent
+    /// at the size they are drawn. See [`Layout::magnified`].
+    pub magnify: u32,
+}
+
+/// Greatest common divisor.
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// The cells a block has to be a multiple of, along one side, to hold a whole number of
+/// source pixels when each one is `factor` terminal pixels: two 23-pixel cells at 2x, or
+/// one 16-pixel cell.
+fn magnify_unit(cell: u32, factor: u32) -> u32 {
+    factor / gcd(cell.max(1), factor).max(1)
+}
+
+/// Cells covering `px` terminal pixels, rounded up to whole units of `unit` cells.
+fn cells_for(px: u32, cell: u32, unit: u32) -> u32 {
+    px.div_ceil(cell.max(1)).div_ceil(unit) * unit
+}
+
+/// The size to ask a server for so that its picture, enlarged `factor` times by the
+/// terminal, fills as much of an area of `cols` x `rows` cells as whole units allow.
+pub fn magnified_size(cols: u32, rows: u32, cell_w: u32, cell_h: u32, factor: u32) -> (u32, u32) {
+    let fit = |cells: u32, cell: u32| {
+        let unit = magnify_unit(cell, factor);
+        cells / unit * unit * cell / factor
+    };
+    (fit(cols, cell_w), fit(rows, cell_h))
 }
 
 /// Keep a resampling source box inside the picture.
@@ -198,7 +228,46 @@ impl Layout {
             area_w,
             area_h,
             scale,
+            magnify: 1,
         }
+    }
+
+    /// The same picture, enlarged `factor` times by the terminal instead of by us.
+    ///
+    /// Each tile then carries the source's own pixels and is stretched over its cells, so a
+    /// picture zoomed to 200% is a quarter of the pixels to send -- to the terminal, and
+    /// from there to every device showing it -- and none to resample. The text is as soft
+    /// as the terminal's own scaling makes it.
+    ///
+    /// `None` unless the whole source fits in the area at exactly that factor, in blocks
+    /// of cells that each hold a whole number of source pixels; anything else stays as it
+    /// was.
+    pub fn magnified(&self, factor: u32) -> Option<Self> {
+        if factor < 2 || self.src_w == 0 || self.src_h == 0 {
+            return None;
+        }
+        let (dst_w, dst_h) = (self.src_w * factor, self.src_h * factor);
+        let span_cols = cells_for(dst_w, self.cell_w, magnify_unit(self.cell_w, factor));
+        let span_rows = cells_for(dst_h, self.cell_h, magnify_unit(self.cell_h, factor));
+        let (area_cols, area_rows) = (self.area_w / self.cell_w, self.area_h / self.cell_h);
+        if span_cols > area_cols || span_rows > area_rows {
+            return None;
+        }
+        Some(Self {
+            src: Rect::new(0, 0, self.src_w, self.src_h),
+            dst_w,
+            dst_h,
+            origin_col: ((area_cols - span_cols) / 2) as u16,
+            origin_row: ((area_rows - span_rows) / 2) as u16,
+            scale: f64::from(factor),
+            magnify: factor,
+            ..*self
+        })
+    }
+
+    /// True when tuiview resamples the picture itself: scaled, and not by the terminal.
+    pub fn resamples(&self) -> bool {
+        self.needs_scaling() && self.magnify == 1
     }
 
     /// True when the source has to be resampled to reach the destination.
@@ -247,7 +316,7 @@ impl Layout {
         let y1 = (f64::from(rel_y + visible.h) * self.scale).ceil() as u32;
 
         let dst = Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
-        let padded = if self.needs_scaling() {
+        let padded = if self.resamples() {
             dst.expand(self.filter().dst_padding())
         } else {
             dst
@@ -303,13 +372,25 @@ struct TileGrid {
     cell_h: u32,
     dst_w: u32,
     dst_h: u32,
+    /// The layout's `magnify`, and the cells a magnified tile's sides are multiples of.
+    magnify: u32,
+    unit_cols: u32,
+    unit_rows: u32,
 }
 
 impl TileGrid {
     fn new(layout: &Layout) -> Self {
         let (cell_w, cell_h) = (layout.cell_w.max(1), layout.cell_h.max(1));
-        let tile_cols = TILE_TARGET_PX.div_ceil(cell_w).max(1) as u16;
-        let tile_rows = TILE_TARGET_PX.div_ceil(cell_h).max(1) as u16;
+        let magnify = layout.magnify.max(1);
+        let (unit_cols, unit_rows) = if magnify > 1 {
+            (magnify_unit(cell_w, magnify), magnify_unit(cell_h, magnify))
+        } else {
+            (1, 1)
+        };
+        // Sized by what they carry: a magnified tile is as many source pixels as any other.
+        let target = TILE_TARGET_PX * magnify;
+        let tile_cols = cells_for(target, cell_w, unit_cols).max(1) as u16;
+        let tile_rows = cells_for(target, cell_h, unit_rows).max(1) as u16;
 
         let tile_px_w = u32::from(tile_cols) * cell_w;
         let tile_px_h = u32::from(tile_rows) * cell_h;
@@ -328,7 +409,25 @@ impl TileGrid {
             cell_h,
             dst_w: layout.dst_w,
             dst_h: layout.dst_h,
+            magnify,
+            unit_cols,
+            unit_rows,
         }
+    }
+
+    /// The cells a magnified tile is stretched over, or `None` when tiles are drawn a
+    /// pixel per pixel: its rectangle widened to whole cells, in whole units. The edge
+    /// tiles are the only ones that widen, past the picture, and what they show there is
+    /// black.
+    fn tile_cells(&self, tx: u16, ty: u16) -> Option<(u16, u16)> {
+        if self.magnify == 1 {
+            return None;
+        }
+        let r = self.tile_rect(tx, ty);
+        Some((
+            cells_for(r.w, self.cell_w, self.unit_cols) as u16,
+            cells_for(r.h, self.cell_h, self.unit_rows) as u16,
+        ))
     }
 
     fn len(&self) -> usize {
@@ -448,6 +547,9 @@ struct Content {
     /// Which resampling produced it, if any. Two modes can land on the same scale and
     /// filter it differently.
     filter: Option<Filter>,
+    /// Whether the terminal does the enlarging, and by how much: the same scale reached
+    /// by resampling is a different image under the same id.
+    magnify: u32,
     generation: u32,
 }
 
@@ -584,7 +686,7 @@ impl Renderer {
 
         self.layout = layout;
         self.grid = grid;
-        if self.layout.needs_scaling() {
+        if self.layout.resamples() {
             self.scaled.resize(self.layout.dst_w, self.layout.dst_h);
         } else {
             self.scaled.resize(0, 0);
@@ -608,7 +710,8 @@ impl Renderer {
                 if tile.held != Some(want) {
                     self.owing += 1;
                 } else if tile.placed_at != Some(cell) {
-                    place_existing(&mut cleanup, self.grid.id(tx, ty), cell.0, cell.1);
+                    let cells = self.grid.tile_cells(tx, ty);
+                    place_existing(&mut cleanup, self.grid.id(tx, ty), cell.0, cell.1, cells);
                     tile.placed_at = Some(cell);
                 }
             }
@@ -628,7 +731,8 @@ impl Renderer {
             dst: self.grid.tile_rect(tx, ty),
             from: (self.layout.src.x, self.layout.src.y),
             scale: self.layout.scale,
-            filter: self.layout.needs_scaling().then(|| self.layout.filter()),
+            filter: self.layout.resamples().then(|| self.layout.filter()),
+            magnify: self.layout.magnify,
             generation: self.tiles[usize::from(ty) * usize::from(self.grid.nx) + usize::from(tx)]
                 .touched,
         }
@@ -703,7 +807,13 @@ impl Renderer {
                     continue;
                 }
                 let (col, row) = self.cell_of(tx, ty);
-                place_existing(out, self.grid.id(tx, ty), col, row);
+                place_existing(
+                    out,
+                    self.grid.id(tx, ty),
+                    col,
+                    row,
+                    self.grid.tile_cells(tx, ty),
+                );
                 self.tiles[idx].placed_at = Some((col, row));
             }
         }
@@ -911,7 +1021,7 @@ impl Renderer {
         // Resample once per frame, and only the part of the picture being sent. A caret
         // blinking in a scaled session used to cost a whole screen of resampling for one
         // tile's worth of pixels.
-        if self.layout.needs_scaling() {
+        if self.layout.resamples() {
             if self.scaled.width() != self.layout.dst_w || self.scaled.height() != self.layout.dst_h
             {
                 self.scaled.resize(self.layout.dst_w, self.layout.dst_h);
@@ -945,7 +1055,7 @@ impl Renderer {
 
         // In 1:1 modes tiles are cut straight out of the source, offset by the
         // pan position; when scaling they come from the resampled copy.
-        let (source, off_x, off_y) = if self.layout.needs_scaling() {
+        let (source, off_x, off_y) = if self.layout.resamples() {
             (&self.scaled, 0, 0)
         } else {
             (fb, self.layout.src.x, self.layout.src.y)
@@ -963,17 +1073,32 @@ impl Renderer {
                     continue;
                 }
 
-                let from = Rect::new(tile.x + off_x, tile.y + off_y, tile.w, tile.h);
+                // A magnified tile is the source under its block of cells, which the
+                // terminal stretches back over them; any other is the pixels it covers.
+                let cells = self.grid.tile_cells(tx, ty);
+                let from = match cells {
+                    Some((cols, rows)) => {
+                        let k = self.layout.magnify;
+                        Rect::new(
+                            off_x + tile.x / k,
+                            off_y + tile.y / k,
+                            u32::from(cols) * self.grid.cell_w / k,
+                            u32::from(rows) * self.grid.cell_h / k,
+                        )
+                    }
+                    None => Rect::new(tile.x + off_x, tile.y + off_y, tile.w, tile.h),
+                };
                 let col = self.layout.origin_col + tx * self.grid.tile_cols;
                 let row = self.layout.origin_row + ty * self.grid.tile_rows;
                 let at = Placement {
                     id: self.grid.id(tx, ty),
                     col,
                     row,
-                    w: tile.w,
-                    h: tile.h,
+                    w: from.w,
+                    h: from.h,
+                    cells,
                 };
-                let bytes = tile_bytes(tile);
+                let bytes = tile_bytes(from);
 
                 // Packed straight into an object of its own where shared memory is in
                 // play, and into a buffer to be encoded where it is not.
@@ -1002,7 +1127,7 @@ impl Renderer {
                 }
 
                 stats.tiles += 1;
-                stats.pixels += tile.area();
+                stats.pixels += from.area();
             }
         }
 
@@ -1811,6 +1936,98 @@ mod tests {
         assert_eq!(stats.tiles, 1);
         assert!(stats.bytes > 0);
         assert_eq!(String::from_utf8_lossy(&out).matches("a=T").count(), 1);
+    }
+
+    /// A phone pane in Rex: 49x45 cells of 23x45 pixels, at three pixels a point.
+    fn phone() -> Metrics {
+        metrics(49, 45, 23, 45)
+    }
+
+    /// The phone at 2x: the size asked for, what a Mac makes of it (multiples of 8), and
+    /// the layout the terminal enlarges.
+    fn phone_at_2x() -> Layout {
+        let m = phone();
+        assert_eq!(magnified_size(49, 44, 23, 45, 2), (552, 990));
+        Layout::compute(&m, ScaleMode::Fit, 552, 984, (0, 0))
+            .magnified(2)
+            .expect("552x984 fits the phone at 2x")
+    }
+
+    #[test]
+    fn a_magnified_layout_fills_whole_units_of_cells() {
+        let l = phone_at_2x();
+        assert_eq!((l.dst_w, l.dst_h, l.magnify), (1104, 1968, 2));
+        assert_eq!((l.origin_col, l.origin_row), (0, 0));
+        assert!(!l.resamples());
+        // One source pixel is two terminal pixels, both ways.
+        assert_eq!(l.terminal_px_to_src(1103, 1967), Some((551, 983)));
+        assert_eq!(l.terminal_px_to_src(2, 2), Some((1, 1)));
+
+        // Wider than the pane at 2x: left to be resampled.
+        let m = phone();
+        assert!(
+            Layout::compute(&m, ScaleMode::Fit, 600, 984, (0, 0))
+                .magnified(2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn magnified_tiles_carry_source_pixels_stretched_over_their_cells() {
+        let l = phone_at_2x();
+        let mut r = Renderer::new(l, false, Transfer::Direct);
+        let fb = Framebuffer::new(552, 984);
+        let mut out = Vec::new();
+        let stats = r.compose(&fb, &mut out);
+        r.commit();
+
+        // The 48x44 cells the picture spans, in source pixels: a quarter of what the
+        // same zoom costs resampled, black past the Mac's 984 rows.
+        assert_eq!(stats.pixels, 552 * 990);
+        let text = String::from_utf8_lossy(&out);
+        let sent = text.matches("a=T").count();
+        assert_eq!(sent, stats.tiles);
+        assert_eq!(text.matches(",c=").count(), sent, "every tile is stretched");
+        // Whole units of cells: 23-pixel columns and 45-pixel rows come in pairs at 2x.
+        for keys in text.split("a=T").skip(1) {
+            let value = |key: &str| -> u32 {
+                let at = keys.find(key).unwrap() + key.len();
+                keys[at..]
+                    .split([',', ';'])
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(value(",c=") % 2, 0);
+            assert_eq!(value(",r=") % 2, 0);
+            assert_eq!(value(",s=") * 2, value(",c=") * 23);
+            assert_eq!(value(",v=") * 2, value(",r=") * 45);
+        }
+
+        // A source pixel's damage is one tile's worth.
+        r.mark(Rect::new(300, 500, 1, 1));
+        assert_eq!(r.dirty_tiles(), 1);
+    }
+
+    #[test]
+    fn a_magnified_tile_moved_by_a_relayout_stays_stretched() {
+        let l = phone_at_2x();
+        let mut r = Renderer::new(l, false, Transfer::Direct);
+        let fb = Framebuffer::new(552, 984);
+        r.compose(&fb, &mut Vec::new());
+        r.commit();
+
+        // Two columns wider: the picture moves one cell right and keeps its pixels.
+        let wider = Layout::compute(&metrics(51, 45, 23, 45), ScaleMode::Fit, 552, 984, (0, 0))
+            .magnified(2)
+            .unwrap();
+        assert_eq!(wider.origin_col, 1);
+        let moved = String::from_utf8(r.relayout(wider)).unwrap();
+        assert_eq!(r.dirty_tiles(), 0);
+        let placements = moved.matches("a=p").count();
+        assert!(placements > 0);
+        assert_eq!(moved.matches(",c=").count(), placements);
     }
 
     #[test]

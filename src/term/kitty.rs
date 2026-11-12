@@ -125,6 +125,16 @@ pub struct Placement {
     pub row: u16,
     pub w: u32,
     pub h: u32,
+    /// Columns and rows to stretch the image over, when the terminal is to scale it
+    /// rather than show it a pixel per pixel.
+    pub cells: Option<(u16, u16)>,
+}
+
+/// The `c`/`r` keys that stretch a placement over a block of cells, or nothing.
+fn cells_keys(out: &mut Vec<u8>, cells: Option<(u16, u16)>) {
+    if let Some((cols, rows)) = cells {
+        let _ = write!(out, ",c={cols},r={rows}");
+    }
 }
 
 pub struct KittyEncoder {
@@ -147,7 +157,14 @@ impl KittyEncoder {
     ///
     /// `rgb` must be exactly `w * h * 3` bytes of packed RGB.
     pub fn place_rgb(&mut self, out: &mut Vec<u8>, at: Placement, rgb: &[u8]) {
-        let Placement { id, col, row, w, h } = at;
+        let Placement {
+            id,
+            col,
+            row,
+            w,
+            h,
+            cells,
+        } = at;
         debug_assert_eq!(rgb.len(), (w as usize) * (h as usize) * 3);
         if w == 0 || h == 0 || rgb.is_empty() {
             return;
@@ -191,6 +208,7 @@ impl KittyEncoder {
             "\x1b_Ga=T,q=2,C=1,z={},f=24,i={id},p={PLACEMENT_ID},s={w},v={h}",
             z_for(id)
         );
+        cells_keys(out, cells);
         if *compress {
             out.extend_from_slice(b",o=z");
         }
@@ -226,7 +244,14 @@ impl KittyEncoder {
     /// draws it. One transmission per frame is the shape that would work; see
     /// RENDERING.md.
     pub fn place_shm(&mut self, out: &mut Vec<u8>, at: Placement, name: &str) {
-        let Placement { id, col, row, w, h } = at;
+        let Placement {
+            id,
+            col,
+            row,
+            w,
+            h,
+            cells,
+        } = at;
         if w == 0 || h == 0 {
             return;
         }
@@ -236,9 +261,11 @@ impl KittyEncoder {
         BASE64.encode_string(name.as_bytes(), &mut self.b64);
         let _ = write!(
             out,
-            "\x1b_Ga=T,q=2,C=1,z={},f=24,t=s,i={id},p={PLACEMENT_ID},s={w},v={h};",
+            "\x1b_Ga=T,q=2,C=1,z={},f=24,t=s,i={id},p={PLACEMENT_ID},s={w},v={h}",
             z_for(id)
         );
+        cells_keys(out, cells);
+        out.push(b';');
         out.extend_from_slice(self.b64.as_bytes());
         out.extend_from_slice(b"\x1b\\");
     }
@@ -347,19 +374,22 @@ pub fn hide_image(out: &mut Vec<u8>, id: u32) {
 /// the docs name replacing a placement as the way to "resize or move placements around
 /// the screen without flicker".
 ///
-/// No dimensions: the image has its own, from the transmission that created it, and the
-/// natural size is the size it was drawn at before.
+/// No pixel dimensions: the image has its own, from the transmission that created it.
+/// `cells` is the block it was stretched over then, if it was, since a placement does not
+/// remember it: without them the image would come back at its own size.
 ///
 /// The release beforehand is the discipline every placement here follows, for the reason
 /// [`release_placement`] gives.
-pub fn place_existing(out: &mut Vec<u8>, id: u32, col: u16, row: u16) {
+pub fn place_existing(out: &mut Vec<u8>, id: u32, col: u16, row: u16, cells: Option<(u16, u16)>) {
     release_placement(out, id);
     let _ = write!(out, "\x1b[{};{}H", row as u32 + 1, col as u32 + 1);
     let _ = write!(
         out,
-        "\x1b_Ga=p,q=2,C=1,z={},i={id},p={PLACEMENT_ID}\x1b\\",
+        "\x1b_Ga=p,q=2,C=1,z={},i={id},p={PLACEMENT_ID}",
         z_for(id)
     );
+    cells_keys(out, cells);
+    out.extend_from_slice(b"\x1b\\");
 }
 
 /// Fill a block of cells with one colour, as an image on an overlay layer.
@@ -443,7 +473,14 @@ mod tests {
     use std::io::Read;
 
     fn place(id: u32, col: u16, row: u16, w: u32, h: u32) -> Placement {
-        Placement { id, col, row, w, h }
+        Placement {
+            id,
+            col,
+            row,
+            w,
+            h,
+            cells: None,
+        }
     }
 
     /// Pull the payloads out of a stream of graphics commands, returning the

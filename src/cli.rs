@@ -89,6 +89,12 @@ pub struct Args {
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(0..=240), value_name = "FPS")]
     pub phone_fps: u32,
 
+    /// Zoom while the pane is shown on a phone or tablet, kept apart from --zoom. At a
+    /// whole 200% or 300% the terminal does the enlarging, so it sends a quarter or a
+    /// ninth of the pixels.
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u16).range(25..=400), value_name = "PERCENT")]
+    pub phone_zoom: u16,
+
     /// Never send input to the server.
     #[arg(long)]
     pub view_only: bool,

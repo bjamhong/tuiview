@@ -99,6 +99,13 @@ frames a second (`--phone-fps`, or 0 for no limit) and asks the Mac for updates 
 faster, since everything drawn there goes over the phone's connection. Outside Rex
 there is no one to ask and nothing changes.
 
+A phone also has its own zoom, 200% to begin with (`--phone-zoom`), kept apart from the
+computer's: a phone's screen has three pixels to the point, so the Mac's interface at
+one pixel per pixel is a third of its size there. At a whole 200% or 300% tuiview sends
+the Mac's own pixels and has the terminal enlarge them, a quarter or a ninth of the
+pixels the same zoom would cost enlarged here, for text a little softer. A status line
+too narrow for everything drops the sizes before the zoom buttons.
+
 Whatever the device, a tile goes to the terminal only if its pixels changed: a Mac
 often re-sends more of the screen than changed. The log gets a line every 30 s of
 frames, tiles and bytes sent, which is the way to see where a phone's data went.
