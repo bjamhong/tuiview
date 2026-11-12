@@ -20,6 +20,7 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::app::{FpsMeter, describe, human_bytes};
 use crate::cli::{Args, ScaleMode};
+use crate::device::{self, Device};
 use crate::remote::{
     Backend, Connect, ConnectError, Input, Key, ResizeStatus, Screen, ScreenInfo, ScreenLayout,
     Update,
@@ -66,6 +67,10 @@ const NATIVE_SLACK: u16 = 16;
 /// Floor on the gap between two update requests, so a server that answers an
 /// incremental request instantly cannot spin us at full speed.
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(2);
+
+/// How often the log gets a line of what the session has been sending, which is what
+/// says where a phone's data went without opening the statistics on its screen.
+const TALLY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a frame will wait for the update it would be drawing to finish arriving,
 /// measured from the arrival of that update's first rectangle.
@@ -331,6 +336,19 @@ struct Session<B: Backend> {
     /// How long a frame is allowed, from `--fps`. What the render tick is paced by, and
     /// what says whether a frame is owed when an update finishes arriving.
     frame_time: Duration,
+    /// `frame_time` on a computer, and on a phone or tablet (`--phone-fps`; `None` when
+    /// that is 0 and the frame rate stays the same everywhere).
+    desktop_frame_time: Duration,
+    handheld_frame_time: Option<Duration>,
+    /// Whether the pane is on a phone or tablet now, which also spaces the requests for
+    /// updates a frame apart: the remote has nothing to encode that will not be shown.
+    handheld: bool,
+    /// Asks the device watch to look again, after a resize. `None` outside Rex.
+    device_nudge: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// The frame time changed, so the render tick has to be made again.
+    retime: bool,
+    /// What has gone to the terminal and come from the server since the last log line.
+    tally: Tally,
     /// Where the pointer is, in terminal pixels, so it can be put back after a resize.
     pointer_px: Option<(u32, u32)>,
     /// A rectangle of the update being received has been applied and the update is not
@@ -419,7 +437,13 @@ impl<B: Backend> Session<B> {
             status_targets: Vec::new(),
             toast: Toast::default(),
             fps: FpsMeter::new(),
-            frame_time: Duration::from_micros(1_000_000 / u64::from(args.fps)),
+            frame_time: frame_time(args.fps),
+            desktop_frame_time: frame_time(args.fps),
+            handheld_frame_time: (args.phone_fps > 0).then(|| frame_time(args.phone_fps)),
+            handheld: false,
+            device_nudge: None,
+            retime: false,
+            tally: Tally::new(),
             mid_update: false,
             max_partial_wait: max_partial_wait(),
             pointer_px: None,
@@ -439,13 +463,16 @@ impl<B: Backend> Session<B> {
 
     async fn run(&mut self) -> Result<()> {
         let mut terminal = EventStream::new();
-        let mut ticker = interval(self.frame_time);
-        // Falling behind should drop frames, not queue them up to be raced
-        // through later.
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut ticker = render_tick(self.frame_time);
+        let mut device = device::watch();
+        self.device_nudge = device.as_ref().map(|watch| watch.nudger());
 
         while !self.quit {
+            if std::mem::take(&mut self.retime) {
+                ticker = render_tick(self.frame_time);
+            }
             tokio::select! {
+                Some(shown_on) = next_device(&mut device) => self.on_device(shown_on),
                 update = self.backend.recv() => match update {
                     Ok(update) => self.on_update(update).await?,
                     Err(err) => {
@@ -546,6 +573,8 @@ impl<B: Backend> Session<B> {
                     self.delivery = Some(at.elapsed());
                     self.last_update_pixels = std::mem::take(&mut self.update_pixels);
                     self.updates.tick();
+                    self.tally.updates += 1;
+                    self.tally.update_pixels += self.last_update_pixels;
                 }
                 if self.fps.since_last() >= self.frame_time {
                     self.draw()?;
@@ -1020,6 +1049,10 @@ impl<B: Backend> Session<B> {
                 // Coalesce: a window drag produces a stream of these.
                 tracing::debug!("resize event: {cols}x{rows} cells");
                 self.pending_metrics = Some(Instant::now());
+                // A pane taken on another device is resized to fit it.
+                if let Some(nudge) = &self.device_nudge {
+                    nudge.notify_one();
+                }
             }
             Event::FocusLost => {
                 // Whatever is held here is not held there.
@@ -1174,6 +1207,11 @@ impl<B: Backend> Session<B> {
     }
 
     async fn on_tick(&mut self) -> Result<()> {
+        if self.tally.since.elapsed() >= TALLY_INTERVAL {
+            let tally = std::mem::replace(&mut self.tally, Tally::new());
+            tally.log(self.handheld);
+        }
+
         // A resize is waiting: adopt the new geometry, and ask the server to match it if
         // it is willing to.
         //
@@ -1356,7 +1394,12 @@ impl<B: Backend> Session<B> {
         if self.awaiting_update {
             return Ok(());
         }
-        if self.requested_at.elapsed() < MIN_REQUEST_INTERVAL {
+        let spacing = if self.handheld {
+            self.frame_time
+        } else {
+            MIN_REQUEST_INTERVAL
+        };
+        if self.requested_at.elapsed() < spacing {
             // Let the render tick pick it up shortly.
             return Ok(());
         }
@@ -1425,6 +1468,7 @@ impl<B: Backend> Session<B> {
                 self.renderer.commit();
                 self.chrome.commit();
                 self.fps.tick();
+                self.tally.add(&stats);
             }
             Err(Busy::Full(buf)) => {
                 self.dropped += 1;
@@ -1575,6 +1619,39 @@ impl<B: Backend> Session<B> {
         self.pending_cleanup.extend_from_slice(&cleanup);
     }
 
+    /// The pane moved to another device: a phone or tablet gets `--phone-fps`, anything
+    /// else `--fps`. An unknown device changes nothing.
+    fn on_device(&mut self, shown_on: Device) {
+        let Some(handheld_frame_time) = self.handheld_frame_time else {
+            return;
+        };
+        let handheld = match &shown_on {
+            Device::Handheld { .. } => true,
+            Device::Desktop => false,
+            Device::Unknown => return,
+        };
+        if handheld == self.handheld {
+            return;
+        }
+        self.handheld = handheld;
+        self.frame_time = if handheld {
+            handheld_frame_time
+        } else {
+            self.desktop_frame_time
+        };
+        self.retime = true;
+        let fps = (1.0 / self.frame_time.as_secs_f64()).round();
+        let note = match shown_on {
+            Device::Handheld { label } => format!(
+                "on {}: {fps} fps, to save data",
+                label.as_deref().unwrap_or("a phone")
+            ),
+            _ => format!("back on a computer: {fps} fps"),
+        };
+        tracing::info!("{note}");
+        self.set_note(note);
+    }
+
     async fn send(&self, input: Input) -> Result<()> {
         self.backend
             .send(input)
@@ -1641,6 +1718,82 @@ impl<B: Backend> Session<B> {
 /// Dashes rather than a zero or a stale figure: an unmeasured latency is not a fast
 /// one, and the old code showed the age of the last request it happened to send, which
 /// only ever grew.
+fn frame_time(fps: u32) -> Duration {
+    Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
+}
+
+/// The tick that paces drawing. Falling behind drops frames rather than queueing them
+/// up to be raced through later.
+fn render_tick(frame_time: Duration) -> tokio::time::Interval {
+    let mut ticker = interval(frame_time);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
+/// The next device the pane is shown on, or never, outside a terminal that says.
+async fn next_device(watch: &mut Option<device::Watch>) -> Option<Device> {
+    match watch {
+        Some(watch) => {
+            if watch.changes.changed().await.is_err() {
+                // The watch gave up; stop asking it.
+                std::future::pending::<()>().await;
+            }
+            Some(watch.changes.borrow_and_update().clone())
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Counts for the periodic log line.
+struct Tally {
+    since: Instant,
+    frames: u64,
+    tiles: u64,
+    pixels: u64,
+    updates: u64,
+    update_pixels: u64,
+}
+
+impl Tally {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            tiles: 0,
+            pixels: 0,
+            updates: 0,
+            update_pixels: 0,
+        }
+    }
+
+    fn add(&mut self, frame: &FrameStats) {
+        if frame.tiles > 0 {
+            self.frames += 1;
+            self.tiles += frame.tiles as u64;
+            self.pixels += frame.pixels;
+        }
+    }
+
+    fn log(&self, handheld: bool) {
+        if self.frames == 0 && self.updates == 0 {
+            return;
+        }
+        let secs = self.since.elapsed().as_secs_f64();
+        tracing::info!(
+            "last {secs:.0} s{}: {} frames with pictures ({:.1}/s), {} tiles, {:.1} MB of \
+             pixels to the terminal ({:.2} MB/s); {} updates from the server, {:.1} MP",
+            if handheld { " on a phone" } else { "" },
+            self.frames,
+            self.frames as f64 / secs,
+            self.tiles,
+            self.pixels as f64 * 3.0 / 1e6,
+            self.pixels as f64 * 3.0 / 1e6 / secs,
+            self.updates,
+            self.update_pixels as f64 / 1e6,
+        );
+    }
+}
+
 fn format_rtt(rtt: Option<Duration>) -> String {
     match rtt {
         Some(rtt) => format!("{}ms", rtt.as_millis()),

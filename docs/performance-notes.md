@@ -1,7 +1,7 @@
 # Latency and frame rate: what limits them
 
 A running list of where time goes in a macOS Screen Sharing session and what could be
-done about it. Nothing here is implemented yet. Each idea says whether the limit is
+done about it. Each idea says whether the limit is
 Apple's protocol or tuiview's own code, and how to check it before working on it.
 
 `Ctrl+A` then `c` shows tuiview's statistics while connected: frames per second, bytes
@@ -16,6 +16,13 @@ change.
 - **A frame costs 46-61 ms**, from tuiview's request to the end of the Mac's update, as the
   status line showed. With 5 ms of network, most of it is the Mac encoding and sending the
   update, and tuiview decoding it.
+
+- **Phone data (2026-11-12, Rex's iPhone app over Tailscale).** With the pane on the
+  phone, the Rex server sent the phone about 5.8 MB/s while tuiview drew as fast as the
+  Mac answered; pausing tuiview dropped it to about 2.5 KB/s, so it is all picture. Rex
+  sends roughly a third of the raw RGB tuiview hands it. Capping the phone at 10 fps
+  brought it to about 3 MB/s, and skipping pixels that did not change to about
+  2.2 MB/s, with about 18 tiles (15% of a 1120x1976 screen) changing in every frame.
 
 ## Apple's protocol
 
@@ -40,9 +47,9 @@ change.
 
 4. **How frames reach the terminal (implementation).** desktui measured a full 1600x832
    update at 14 ms through base64 and zlib, against 1.6 ms through shared memory (`t=s`).
-   Rex is a server with separate app clients, so shared memory may not be available, or
-   may not reach the app. **Check:** which transfer the probe picks in Rex (log), and the
-   frame time in Rex against Ghostty on the same session.
+   Rex supports shared memory (`--print-caps` says so), so tuiview's side of the hand-off
+   is already the fast one. **Check:** the frame time in Rex against Ghostty on the same
+   session.
 5. **Rex's own image path (terminal).** Image data goes from the Rex server to the Rex
    app. Its cost is unknown. **Check:** same session, same pane size, Rex against Ghostty.
 6. **Display size (both).** A pane-sized virtual display is fewer pixels than the Mac's

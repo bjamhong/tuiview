@@ -91,6 +91,18 @@ desktop larger than the pane and shrinks it to fit; zooming in asks for a smalle
 and enlarges it, which is softer. Zoom works with any server that can resize, not
 only Macs.
 
+### On a phone
+
+Rex shows a pane on every device its apps run on, sized for whichever one last took
+it. tuiview asks Rex which device that is, and on a phone or tablet draws at most 10
+frames a second (`--phone-fps`, or 0 for no limit) and asks the Mac for updates no
+faster, since everything drawn there goes over the phone's connection. Outside Rex
+there is no one to ask and nothing changes.
+
+Whatever the device, a tile goes to the terminal only if its pixels changed: a Mac
+often re-sends more of the screen than changed. The log gets a line every 30 s of
+frames, tiles and bytes sent, which is the way to see where a phone's data went.
+
 ### Machines
 
 With no machine named, tuiview asks Tailscale for the tailnet's machines, keeps the

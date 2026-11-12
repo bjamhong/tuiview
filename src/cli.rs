@@ -84,6 +84,11 @@ pub struct Args {
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
 
+    /// Frame rate while the pane is shown on a phone or tablet, to save its data and
+    /// battery. 0 keeps --fps there too. Only Rex says which device shows a pane.
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(0..=240), value_name = "FPS")]
+    pub phone_fps: u32,
+
     /// Never send input to the server.
     #[arg(long)]
     pub view_only: bool,

@@ -3,6 +3,7 @@
 
 mod app;
 mod cli;
+mod device;
 mod hosts;
 mod remote;
 mod render;

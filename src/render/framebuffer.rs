@@ -100,21 +100,39 @@ impl Framebuffer {
 
     /// Write a BGRA rectangle straight in. `src` is tightly packed, `w * h * 4`.
     ///
-    /// Returns the region actually written, which is the caller's damage.
+    /// Returns the part of it whose pixels changed, which is the caller's damage, or
+    /// `None` if none did. A server's rectangle is what it chose to re-encode, which is
+    /// often more than what changed: a whole window for a blinking caret, or the same
+    /// picture again. Every tile it reaches would otherwise go to the terminal again,
+    /// and from there to any device showing it, for pixels it already has.
     pub fn apply_bgra(&mut self, r: Rect, src: &[u8]) -> Option<Rect> {
         let clipped = self.clip(r)?;
         let src_stride = (r.w as usize) * 4;
         if src.len() < src_stride * (r.h as usize) {
             return None;
         }
+        let n = (clipped.w as usize) * 4;
+        // Left, top, right, bottom of what changed, exclusive at the far edges.
+        let mut changed: Option<(u32, u32, u32, u32)> = None;
         for row in 0..clipped.h {
             let src_off = (row as usize) * src_stride;
-            let dst = self.row_range(clipped.x, clipped.y + row, clipped.w);
-            let n = (clipped.w as usize) * 4;
-            self.data[dst].copy_from_slice(&src[src_off..src_off + n]);
+            let new = &src[src_off..src_off + n];
+            let range = self.row_range(clipped.x, clipped.y + row, clipped.w);
+            let held = &mut self.data[range];
+            let Some((first, last)) = differing_span(held, new) else {
+                continue;
+            };
+            held.copy_from_slice(new);
+            for px in held.chunks_exact_mut(4) {
+                px[3] = 0xff;
+            }
+            let (x0, x1, y) = (clipped.x + first, clipped.x + last + 1, clipped.y + row);
+            changed = Some(match changed {
+                None => (x0, y, x1, y + 1),
+                Some((l, t, r, _)) => (l.min(x0), t, r.max(x1), y + 1),
+            });
         }
-        self.force_opaque(clipped);
-        Some(clipped)
+        changed.map(|(l, t, r, b)| Rect::new(l, t, r - l, b - t))
     }
 
     /// Write a packed RGB rectangle, as produced by decoding a Tight JPEG.
@@ -187,15 +205,6 @@ impl Framebuffer {
         Some(clipped)
     }
 
-    fn force_opaque(&mut self, r: Rect) {
-        for row in 0..r.h {
-            let range = self.row_range(r.x, r.y + row, r.w);
-            for px in self.data[range].chunks_exact_mut(4) {
-                px[3] = 0xff;
-            }
-        }
-    }
-
     /// Append a rectangle to `out` as packed RGB, which is what the graphics
     /// protocol takes. Any part of `r` outside the framebuffer is emitted black
     /// so the output is always exactly `r.w * r.h * 3` bytes.
@@ -250,6 +259,18 @@ impl Framebuffer {
     }
 }
 
+/// The first and last pixel at which two rows of BGRA differ, leaving out the padding
+/// byte, which the framebuffer keeps at `0xff` whatever a server sends in it.
+fn differing_span(held: &[u8], new: &[u8]) -> Option<(u32, u32)> {
+    let colour =
+        |row: &[u8], i: usize| u32::from_le_bytes([row[i * 4], row[i * 4 + 1], row[i * 4 + 2], 0]);
+    let pixels = held.len() / 4;
+    let differs = |i: &usize| colour(held, *i) != colour(new, *i);
+    let first = (0..pixels).find(differs)?;
+    let last = (first..pixels).rev().find(differs)?;
+    Some((first as u32, last as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +295,29 @@ mod tests {
         assert_eq!(bgra(&fb, 1, 2), [1, 2, 3, 0xff]);
         assert_eq!(bgra(&fb, 2, 2), [4, 5, 6, 0xff]);
         assert_eq!(bgra(&fb, 0, 2), [0, 0, 0, 0xff]);
+    }
+
+    #[test]
+    fn only_the_pixels_that_changed_are_damage() {
+        let mut fb = Framebuffer::new(8, 8);
+        let mut src = vec![0u8; 6 * 4 * 4];
+        // The same black the framebuffer already holds, padding byte aside: nothing.
+        for px in src.chunks_exact_mut(4) {
+            px[3] = 0x00;
+        }
+        assert_eq!(fb.apply_bgra(Rect::new(1, 1, 6, 4), &src), None);
+
+        // Two pixels that differ, at (2, 1) and (5, 3) of the rectangle: the box
+        // around them, in framebuffer coordinates.
+        src[(6 + 2) * 4] = 7;
+        src[(3 * 6 + 5) * 4 + 2] = 9;
+        let damage = fb.apply_bgra(Rect::new(1, 1, 6, 4), &src).unwrap();
+        assert_eq!(damage, Rect::new(3, 2, 4, 3));
+        assert_eq!(bgra(&fb, 3, 2), [7, 0, 0, 0xff]);
+        assert_eq!(bgra(&fb, 6, 4), [0, 0, 9, 0xff]);
+
+        // And the same again changes nothing.
+        assert_eq!(fb.apply_bgra(Rect::new(1, 1, 6, 4), &src), None);
     }
 
     #[test]

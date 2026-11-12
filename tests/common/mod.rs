@@ -179,6 +179,9 @@ impl FakeTerm {
             "XDG_CONFIG_HOME",
             std::env::temp_dir().join(format!("tuiview-test-config-{}", std::process::id())),
         );
+        // Run from a Rex pane, the test would otherwise ask Rex about that pane, and
+        // change its frame rate with the device it is shown on.
+        cmd.env_remove("REX_BLOCK");
         for (key, value) in env {
             cmd.env(key, value);
         }
