@@ -92,6 +92,15 @@ impl TerminalGuard {
             let mut out = io::stdout();
             let _ = out.write_all(TEARDOWN.as_bytes());
             let _ = out.flush();
+            // The key that quit is still on its way up: its release, in the Kitty
+            // keyboard protocol's own form, arrives after we have stopped listening and
+            // would be typed at the shell prompt (`13;1:3u` and the like). Give it a
+            // moment, then throw away whatever input is pending.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            // SAFETY: tcflush on our own stdin, which is a terminal here.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+            }
         }
         if RAW.swap(false, Ordering::SeqCst) {
             let _ = terminal::disable_raw_mode();

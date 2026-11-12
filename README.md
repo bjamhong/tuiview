@@ -6,8 +6,10 @@ graphics protocol, so it sits in a split next to your shells instead of in a sep
 window.
 
 ```
+tuiview                  # pick one of your tailnet's Macs from a list
+tuiview mini            # by a short name of your own, or by its tailnet name
 tuiview mac@my-mac.tailnet.ts.net
-scripts/tuiview-pane mac@my-mac.tailnet.ts.net    # in Rex: opens it in a pane to the right
+scripts/tuiview-pane mini    # in Rex: in a split to the right instead of this pane
 ```
 
 It needs a terminal that speaks the Kitty graphics protocol: Rex, Ghostty, kitty and
@@ -60,7 +62,9 @@ unencrypted. Neither is the classic VNC password, which macOS only offers when
 * **Your password**, in the login keychain if you agree when asked, never in a file.
   tuiview reaches the keychain through Apple's `/usr/bin/security`, so macOS asks
   once whether that tool may read the entry, and not again after each rebuild of
-  tuiview. `--no-keychain` neither reads nor offers to save one. `--password-file`
+  tuiview. That question is a dialog on the Mac's own screen; if it has not been
+  answered in 4 seconds (you are on a phone, say), tuiview asks for the password in
+  the terminal instead. `--no-keychain` neither reads nor offers to save one. `--password-file`
   and `VNC_PASSWORD` still work.
 
 ### Fitting the Mac to the pane
@@ -87,6 +91,25 @@ desktop larger than the pane and shrinks it to fit; zooming in asks for a smalle
 and enlarges it, which is softer. Zoom works with any server that can resize, not
 only Macs.
 
+### Machines
+
+With no machine named, tuiview asks Tailscale for the tailnet's machines, keeps the
+ones answering on the Screen Sharing port, and lists them to pick from. A machine can
+also be named the way Tailscale names it (`office-mini`; rename it in the Tailscale
+admin console and the new name works) or by a short name of your own.
+
+Nothing has to be registered. After a successful login tuiview remembers the account
+it logged in as and, the first time, the Mac's own display size, in
+`~/.config/tuiview/hosts`:
+
+```
+100.101.102.103:5900 name=mini user=mac home=1920x1080
+```
+
+`name=` is yours to add. A machine reached through its tailnet name or the picker
+reconnects by itself if the connection drops, and logs to
+`~/Library/Logs/tuiview/<name>.log` (the previous run's in `<name>.log.1`).
+
 ### Usage
 
 ```
@@ -96,7 +119,9 @@ tuiview vnc://mac@mini.local --any-network
 tuiview mac@mini --view-only           # look, don't touch
 ```
 
-`Ctrl+A` then `p` opens the menu, `q` quits; see
+`Ctrl+A` then `p` opens the menu, `q` quits; the **−** and **+** in the status line
+zoom, and its `ctrl+a p` opens the menu, which on a phone (Rex's app) is the way in
+since a tap arrives as a click. See
 [UPSTREAM-README.md](UPSTREAM-README.md#keys) for the rest.
 
 ### Limits

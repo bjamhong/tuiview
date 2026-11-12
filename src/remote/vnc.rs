@@ -72,6 +72,12 @@ pub struct Vnc {
     host_key_pin: Option<String>,
     /// The pin was approved in this run and is not saved yet.
     pin_is_new: bool,
+    /// Where to remember the account and the Mac's own display size.
+    hosts: Option<crate::hosts::Hosts>,
+    #[allow(dead_code)] // For notes and logs; the hosts file keys on the address.
+    label: Option<String>,
+    /// The display size the last connection found the server at.
+    found_size: std::sync::Mutex<Option<(u16, u16)>>,
 }
 
 impl Vnc {
@@ -87,7 +93,22 @@ impl Vnc {
             known_hosts: None,
             host_key_pin: None,
             pin_is_new: false,
+            hosts: None,
+            label: None,
+            found_size: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Remember the account and the Mac's own display size in `hosts` after a
+    /// successful login, under `label` if given.
+    pub fn remembering(
+        mut self,
+        hosts: Option<crate::hosts::Hosts>,
+        label: Option<String>,
+    ) -> Self {
+        self.hosts = hosts;
+        self.label = label;
+        self
     }
 
     /// Log in to a Mac as `user`, with pins from `known_hosts` and, when
@@ -134,6 +155,24 @@ impl Connect for Vnc {
     }
 
     fn after_connect(&mut self) -> Result<()> {
+        if let Some(hosts) = self.hosts.as_mut() {
+            let saved = hosts.get(&self.addr);
+            let found = self.found_size.lock().ok().and_then(|f| *f);
+            // The Mac's own size, the first time it is seen, and only if it looks like
+            // a real display rather than a pane-sized one an earlier session left.
+            let home = found.filter(|&(w, h)| saved.home.is_none() && w >= 1024 && h >= 768);
+            // No name: the tailnet's own is used until you give one in the hosts file.
+            let update = crate::hosts::Saved {
+                name: None,
+                user: self.user.clone().filter(|u| saved.user.as_ref() != Some(u)),
+                home,
+            };
+            if update != crate::hosts::Saved::default()
+                && let Err(err) = hosts.remember(&self.addr, update)
+            {
+                tracing::warn!("could not remember {}: {err:#}", self.addr);
+            }
+        }
         if self.pin_is_new
             && let (Some(hosts), Some(pin)) = (&self.known_hosts, &self.host_key_pin)
         {
@@ -166,6 +205,9 @@ impl Connect for Vnc {
                 // continuous updates enabled for a 0x0 rectangle is a black screen.
                 let size = client.resolution().await;
                 let apple = client.is_apple().await;
+                if let Ok(mut found) = self.found_size.lock() {
+                    *found = Some(size);
+                }
                 Ok(VncBackend::new(client, size, self.opts, apple))
             }
             Err(VncError::NoPassword) => Err(ConnectError::NeedsPassword),

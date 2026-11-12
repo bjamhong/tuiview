@@ -38,6 +38,8 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zune-jpeg = "0.5"
+# `tailscale status --json`, for the machine picker.
+serde_json = "1"
 # macOS Screen Sharing: SRP login (security types 33 and 36) and the AES record
 # layer that follows it. Same versions DeskVNC builds against.
 aes = "0.9"

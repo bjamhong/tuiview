@@ -321,6 +321,9 @@ struct Session<B: Backend> {
     /// synchronised block, the old picture stands until the new one replaces it.
     pending_cleanup: Vec<u8>,
     show_stats: bool,
+    /// Columns of the status line that can be clicked, and what each does: zoom out,
+    /// zoom in, and the menu. Worked out each time the line is drawn.
+    status_targets: Vec<(u16, u16, Command)>,
     /// The notification popup in the top-right corner, and the note it is showing.
     toast: Toast,
 
@@ -413,6 +416,7 @@ impl<B: Backend> Session<B> {
             show_menu: false,
             pending_cleanup: Vec::new(),
             show_stats: false,
+            status_targets: Vec::new(),
             toast: Toast::default(),
             fps: FpsMeter::new(),
             frame_time: Duration::from_micros(1_000_000 / u64::from(args.fps)),
@@ -939,6 +943,21 @@ impl<B: Backend> Session<B> {
                 // crosses a note that has already been read -- and a release is never
                 // swallowed, which would leave a button held down over there.
                 let (col, row) = self.input.terminal_cell(&mouse, &self.metrics);
+
+                // The status line is ours: its buttons take a press, and nothing on it
+                // reaches the remote.
+                if row + 1 >= self.metrics.rows {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                        && let Some(&(_, _, cmd)) = self
+                            .status_targets
+                            .iter()
+                            .find(|(start, end, _)| col >= *start && col < *end)
+                    {
+                        self.on_command(cmd).await?;
+                    }
+                    return Ok(());
+                }
+
                 let on_close = self.toast.on_close(&self.metrics, col, row);
                 self.toast.set_hover(on_close);
                 let pressed = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
@@ -1479,13 +1498,43 @@ impl<B: Backend> Session<B> {
             left.push(ink.accent("  ● CMD"));
         }
 
-        status::render(
-            self.chrome.buffer(),
-            &self.metrics,
-            ink,
-            left,
-            vec![ink.text(&figures), ink.bright(&key), ink.text(&label)],
-        );
+        // Zoom as buttons as well as keys: on a phone there is no Ctrl+A to press, but a
+        // tap on the status line arrives as a click. The menu's binding is a button too.
+        let zoom = format!("{}%", self.zoom);
+        let right = vec![
+            ink.bright(" − "),
+            ink.text(&zoom),
+            ink.bright(" + "),
+            ink.text("  "),
+            ink.text(&figures),
+            ink.bright(&key),
+            ink.text(&label),
+        ];
+        let targets: [Option<Command>; 7] = [
+            Some(Command::Zoom(-1)),
+            None,
+            Some(Command::Zoom(1)),
+            None,
+            None,
+            Some(Command::Menu),
+            Some(Command::Menu),
+        ];
+        let width =
+            |spans: &[ratatui::text::Span]| -> u16 { spans.iter().map(|s| s.width() as u16).sum() };
+        let (left_w, right_w) = (width(&left), width(&right));
+        self.status_targets.clear();
+        if left_w + right_w < self.metrics.cols {
+            let mut col = self.metrics.cols - right_w;
+            for (span, target) in right.iter().zip(targets) {
+                let w = span.width() as u16;
+                if let Some(cmd) = target {
+                    self.status_targets.push((col, col + w, cmd));
+                }
+                col += w;
+            }
+        }
+
+        status::render(self.chrome.buffer(), &self.metrics, ink, left, right);
     }
 
     fn relayout(&mut self) {

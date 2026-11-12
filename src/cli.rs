@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 
 /// A pixel-perfect VNC client for terminals that speak the Kitty graphics protocol.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(name = "tuiview", version, about, long_about = None)]
 pub struct Args {
     /// Server to connect to, as `[user@]host`, `host:display` or `host::port`.
@@ -15,7 +15,11 @@ pub struct Args {
     /// double colon to give a raw port number: `host::5900`. A Mac needs the name
     /// of an account on it, given as `user@host` (or with --user). A `vnc://`
     /// prefix is accepted, so the same address works with `open`.
-    #[arg(value_name = "[USER@]HOST[:DISPLAY]", required_unless_present_any = ["print_caps", "test_pattern"])]
+    ///
+    /// A machine on your tailnet can be named the way Tailscale names it, such as
+    /// `office-mini`, or by a short name of your own from `~/.config/tuiview/hosts`.
+    /// With no machine at all, tuiview lists the tailnet's Macs to pick from.
+    #[arg(value_name = "[USER@]HOST[:DISPLAY]")]
     pub server: Option<String>,
 
     /// The account to log in as on a Mac, if not given as `user@host`.
@@ -269,7 +273,7 @@ fn parse_size(s: &str) -> Result<(u16, u16), String> {
 ///
 /// The last `@` before the host decides, so an account name with an `@` in it
 /// (an email-style Apple account) still works.
-fn split_user(spec: &str) -> (Option<String>, &str) {
+pub fn split_user(spec: &str) -> (Option<String>, &str) {
     let spec = spec.trim();
     let spec = spec.strip_prefix("vnc://").unwrap_or(spec);
     let spec = spec.trim_end_matches('/');
@@ -287,7 +291,7 @@ fn split_user(spec: &str) -> (Option<String>, &str) {
 /// * `host:5901`    -> `host:5901`   (values >= 5900 are taken as ports)
 /// * `host::5901`   -> `host:5901`   (explicit port)
 /// * `[::1]:1`      -> `[::1]:5901`  (bracketed IPv6)
-fn parse_server(spec: &str) -> anyhow::Result<String> {
+pub fn parse_server(spec: &str) -> anyhow::Result<String> {
     let spec = spec.trim();
     if spec.is_empty() {
         anyhow::bail!("empty server address");

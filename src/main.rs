@@ -3,6 +3,7 @@
 
 mod app;
 mod cli;
+mod hosts;
 mod remote;
 mod render;
 mod rfb;
@@ -68,7 +69,19 @@ fn run(args: &Args) -> Result<()> {
         return app::run_test_pattern(args, &caps, &guard);
     }
 
-    let (user, addr) = args.server_user_and_addr()?;
+    let target = resolve_target(args)?;
+    let mut args = args.clone();
+    if target.tailnet {
+        // Named or picked from the tailnet: the way it is used day to day, so a
+        // dropped connection comes back, and there is a log to look at afterwards.
+        args.reconnect = true;
+        if args.log_file.is_none() {
+            args.log_file = default_log(&target.label);
+            init_logging(&args);
+        }
+    }
+    let args = &args;
+    let (user, addr) = (target.user.clone(), target.addr.clone());
     let password = resolve_password(args)?;
 
     // Tailscale is what encrypts the link end to end and proves which machine is
@@ -101,11 +114,150 @@ fn run(args: &Args) -> Result<()> {
             local_cursor: !args.view_only,
             clipboard: !args.no_clipboard,
             push: !args.no_push,
-            mac_home_size: args.mac_home_size,
+            mac_home_size: args.mac_home_size.or(target.home),
         },
     )
-    .with_account(user, known_hosts, !args.no_keychain)?;
+    .with_account(user, known_hosts, !args.no_keychain)?
+    .remembering(target.hosts, target.tailnet.then(|| target.label.clone()));
     runtime.block_on(session::run(args, &caps, &guard, &mut vnc))
+}
+
+/// The machine to connect to, and what is known about it.
+struct Target {
+    addr: String,
+    user: Option<String>,
+    /// What to call it: your short name for it, its tailnet name, or the address.
+    label: String,
+    /// Picked from, or named on, the tailnet.
+    tailnet: bool,
+    home: Option<(u16, u16)>,
+    hosts: Option<hosts::Hosts>,
+}
+
+/// Work out the machine from the command line, or ask.
+///
+/// A name is tried as a short name of your own, then as a tailnet machine's name;
+/// anything else (an address, a DNS name, `host:display`) is used as it is. With no
+/// name at all, the tailnet's Macs are listed to pick from.
+fn resolve_target(args: &Args) -> Result<Target> {
+    let mut saved_hosts = match hosts::Hosts::open() {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!("machines will not be remembered: {err:#}");
+            None
+        }
+    };
+    let (spec_user, addr, label, tailnet) = match args.server.as_deref() {
+        None => {
+            let peers = hosts::tailnet_peers()?;
+            let empty = hosts::Hosts::at(std::path::PathBuf::from("/nonexistent/tuiview"))?;
+            let choices = hosts::choices(&peers, saved_hosts.as_ref().unwrap_or(&empty));
+            let choice = hosts::pick(&choices)?;
+            (None, choice.addr, choice.label, true)
+        }
+        Some(spec) => {
+            let (spec_user, host) = cli::split_user(spec);
+            let by_name = saved_hosts.as_ref().and_then(|h| h.by_name(host));
+            if let Some(addr) = by_name {
+                (spec_user, addr, host.to_string(), true)
+            } else if !host.contains(':')
+                && let Ok(peers) = hosts::tailnet_peers()
+                && let Some(peer) = hosts::find_peer(&peers, host)
+                && let Some(addr) = peer.addr()
+            {
+                (spec_user, addr, peer.dns_label.clone(), true)
+            } else {
+                (spec_user, cli::parse_server(host)?, host.to_string(), false)
+            }
+        }
+    };
+    let saved = saved_hosts
+        .as_mut()
+        .map(|h| h.get(&addr))
+        .unwrap_or_default();
+    let label = saved.name.clone().unwrap_or(label);
+    let mut user = args.user.clone().or(spec_user).or(saved.user);
+    if user.is_none() && tailnet {
+        // A Mac logs in as one of its accounts. Asked once; remembered after a login.
+        let answer = prompt_line(&format!("Account to log in to {label} as: "))?;
+        user = Some(answer).filter(|u| !u.is_empty());
+    }
+    Ok(Target {
+        addr,
+        user,
+        label,
+        tailnet,
+        home: saved.home,
+        hosts: saved_hosts,
+    })
+}
+
+/// `~/Library/Logs/tuiview/<name>.log`, with the previous run's kept as `.log.1`.
+fn default_log(label: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = std::path::PathBuf::from(home).join("Library/Logs/tuiview");
+    std::fs::create_dir_all(&dir).ok()?;
+    let name: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("{name}.log"));
+    let _ = std::fs::rename(&path, dir.join(format!("{name}.log.1")));
+    Some(path)
+}
+
+/// Ask for a line of text on the terminal, echoed. Raw mode is on.
+fn prompt_line(question: &str) -> Result<String> {
+    use std::io::Read;
+    let mut out = std::io::stdout();
+    write!(out, "{question}")?;
+    out.flush()?;
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut stdin = std::io::stdin();
+    loop {
+        if stdin.read(&mut byte)? == 0 {
+            break;
+        }
+        match byte[0] {
+            b'\r' | b'\n' => break,
+            0x03 | 0x04 => {
+                writeln!(out, "\r")?;
+                anyhow::bail!("cancelled");
+            }
+            0x7f | 0x08 => {
+                while let Some(b) = line.pop() {
+                    if b & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
+                write!(out, "\x08 \x08")?;
+            }
+            // Escape sequences (arrows, key releases) are not part of a name: skip to
+            // the final byte of a CSI sequence.
+            0x1b => {
+                let mut b = [0u8; 1];
+                if stdin.read(&mut b)? == 1 && b[0] == b'[' {
+                    while stdin.read(&mut b)? == 1 && !(0x40..=0x7e).contains(&b[0]) {}
+                }
+            }
+            b if b >= 0x20 => {
+                line.push(b);
+                out.write_all(&[b])?;
+            }
+            _ => {}
+        }
+        out.flush()?;
+    }
+    write!(out, "\r\n")?;
+    out.flush()?;
+    Ok(String::from_utf8_lossy(&line).trim().to_string())
 }
 
 /// A password from the arguments or the environment, if either has one.

@@ -121,20 +121,82 @@ pub fn keychain_account(user: &str, addr: &str) -> String {
 #[cfg(target_os = "macos")]
 const SECURITY: &str = "/usr/bin/security";
 
+/// How long the keychain may take before it is taken to be asking for approval in a
+/// dialog. That dialog is on the Mac's own screen, which someone using the session
+/// from elsewhere (Rex on a phone) cannot reach, so the password is asked for in the
+/// terminal instead.
 #[cfg(target_os = "macos")]
-pub fn keychain_get(user: &str, addr: &str) -> Option<String> {
+const KEYCHAIN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Run `security`, feeding it `input`, and give up after [`KEYCHAIN_PATIENCE`].
+/// `None` means it was still waiting, most likely on an approval dialog.
+#[cfg(target_os = "macos")]
+fn security(args: &[&str], input: Option<&[u8]>) -> Option<std::process::Output> {
+    use std::io::{Read, Write};
     use std::process::Stdio;
-    // `-g` rather than `-w`: `-w` prints a password with any non-ASCII byte as bare
-    // hex, which a password that happens to be hex digits cannot be told apart from.
-    let out = Command::new(SECURITY)
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a"])
-        .arg(keychain_account(user, addr))
-        .arg("-g")
-        .stdin(Stdio::null())
+    let mut child = Command::new(SECURITY)
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .ok()?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let _ = stdin.write_all(data);
+    }
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stderr = Vec::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_end(&mut stderr);
+                }
+                return Some(std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                });
+            }
+            Ok(None) if started.elapsed() < KEYCHAIN_PATIENCE => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(
+                    "the keychain did not answer in {KEYCHAIN_PATIENCE:?}; it is probably asking for approval on the Mac's screen"
+                );
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn keychain_get(user: &str, addr: &str) -> Option<String> {
+    // `-g` rather than `-w`: `-w` prints a password with any non-ASCII byte as bare
+    // hex, which a password that happens to be hex digits cannot be told apart from.
+    let account = keychain_account(user, addr);
+    let args = [
+        "find-generic-password",
+        "-s",
+        KEYCHAIN_SERVICE,
+        "-a",
+        &account,
+        "-g",
+    ];
+    let Some(out) = security(&args, None) else {
+        let _ = crate::say(
+            "The keychain wants approval on this Mac's screen (choose Always Allow there \
+             to stop it asking). Asking here instead.",
+        );
+        return None;
+    };
     if !out.status.success() {
         return None;
     }
@@ -166,8 +228,6 @@ fn security_quote(word: &str) -> String {
 
 #[cfg(target_os = "macos")]
 pub fn keychain_set(user: &str, addr: &str, password: &str) -> Result<()> {
-    use std::io::Write;
-    use std::process::Stdio;
     anyhow::ensure!(
         !password.contains(['\n', '\r']),
         "a password with a line break cannot be kept in the keychain this way"
@@ -183,22 +243,9 @@ pub fn keychain_set(user: &str, addr: &str, password: &str) -> Result<()> {
         security_quote(&format!("tuiview: {account}")),
         security_quote(password),
     );
-    let mut child = Command::new(SECURITY)
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting /usr/bin/security")?;
-    child
-        .stdin
-        .take()
-        .context("no stdin for /usr/bin/security")?
-        .write_all(command.as_bytes())
-        .context("talking to /usr/bin/security")?;
-    let out = child
-        .wait_with_output()
-        .context("waiting for /usr/bin/security")?;
+    let out = security(&["-i"], Some(command.as_bytes())).context(
+        "the keychain wants approval on this Mac's screen to save the password; it was not saved",
+    )?;
     anyhow::ensure!(
         out.status.success(),
         "saving the password to the keychain failed: {}",
@@ -222,7 +269,7 @@ pub fn keychain_set(_user: &str, _addr: &str, _password: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// The Tailscale command: on the PATH, else inside the Mac app.
-fn tailscale_cli() -> Option<PathBuf> {
+pub fn tailscale_cli() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|p| p.join("tailscale"))
