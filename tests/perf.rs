@@ -66,7 +66,7 @@ fn pack_tile(frame: &[u8], tile: (u32, u32, u32, u32), out: &mut Vec<u8>) {
     for row in 0..th {
         let start = (((ty + row) * WIDTH + tx) * 4) as usize;
         let end = start + (tw * 4) as usize;
-        for px in frame[start..end].chunks_exact(4) {
+        for px in frame[start..end].as_chunks::<4>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0]]);
         }
     }
@@ -116,8 +116,10 @@ fn pack_tile_into(frame: &[u8], tile: (u32, u32, u32, u32), out: &mut [u8]) {
         let start = (((ty + row as u32) * WIDTH + tx) * 4) as usize;
         let end = start + (tw * 4) as usize;
         for (px, rgb) in frame[start..end]
-            .chunks_exact(4)
-            .zip(line.chunks_exact_mut(3))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(line.as_chunks_mut::<3>().0.iter_mut())
         {
             rgb.copy_from_slice(&[px[2], px[1], px[0]]);
         }

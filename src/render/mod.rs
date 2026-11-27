@@ -919,7 +919,7 @@ impl Renderer {
         if !self.cursor_sent {
             // BGRA on the wire, RGBA in the protocol.
             let mut rgba = Vec::with_capacity(cursor.pixels.len());
-            for px in cursor.pixels.chunks_exact(4) {
+            for px in cursor.pixels.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
             place_rgba(out, CURSOR_IMAGE_ID, at, cursor.w, cursor.h, &rgba);

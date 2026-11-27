@@ -421,8 +421,10 @@ mod client_msg_tests {
         assert_eq!(bytes[0], 2, "message-type");
         assert_eq!(u16::from_be_bytes([bytes[2], bytes[3]]), 4, "count");
         let ids: Vec<i32> = bytes[4..]
-            .chunks_exact(4)
-            .map(|c| i32::from_be_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_be_bytes(*c))
             .collect();
         assert_eq!(ids, vec![7, 16, -23, -254]);
     }

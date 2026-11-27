@@ -699,7 +699,9 @@ mod tests {
         let (_, pixels) = sink.image();
         // 10,20,30 then +1,+2,+3 then +5,+5,+5.
         let channels: Vec<[u8; 3]> = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|px| [px[2], px[1], px[0]])
             .collect();
         assert_eq!(channels, vec![[10, 20, 30], [11, 22, 33], [16, 27, 38]]);
@@ -709,7 +711,7 @@ mod tests {
         // and ignores this one -- asserted here so that if the renderer ever starts
         // reading it, this fails rather than the picture going transparent.
         assert!(
-            pixels.chunks_exact(4).all(|px| px[3] == 0),
+            pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0),
             "the gradient filter now sets alpha; pack_rgb has to be checked"
         );
     }

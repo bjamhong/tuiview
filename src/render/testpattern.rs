@@ -87,7 +87,7 @@ impl TestPattern {
     /// Advance one frame, returning the regions that changed.
     pub fn step(&mut self, fb: &mut Framebuffer, damage: &mut Vec<Rect>) {
         // Erase what moved last frame.
-        for r in self.drawn_cursor.drain(..).collect::<Vec<_>>() {
+        for r in std::mem::take(&mut self.drawn_cursor) {
             self.restore(fb, r);
             damage.push(r);
         }

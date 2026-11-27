@@ -177,7 +177,7 @@ mod tests {
             }
         }
         // apply_bgra forces opacity, so poke the padding back to zero by hand.
-        for px in src.data_mut().chunks_exact_mut(4) {
+        for px in src.data_mut().as_chunks_mut::<4>().0.iter_mut() {
             px[3] = 0;
         }
 

@@ -66,7 +66,7 @@ impl Framebuffer {
         }
 
         let mut next = vec![0u8; (w as usize) * (h as usize) * 4];
-        for px in next.chunks_exact_mut(4) {
+        for px in next.as_chunks_mut::<4>().0 {
             px[3] = 0xff;
         }
 
@@ -123,7 +123,7 @@ impl Framebuffer {
                 continue;
             };
             held.copy_from_slice(new);
-            for px in held.chunks_exact_mut(4) {
+            for px in held.as_chunks_mut::<4>().0 {
                 px[3] = 0xff;
             }
             let (x0, x1, y) = (clipped.x + first, clipped.x + last + 1, clipped.y + row);
@@ -146,10 +146,13 @@ impl Framebuffer {
             let src_off = (row as usize) * src_stride;
             let dst_range = self.row_range(clipped.x, clipped.y + row, clipped.w);
             let dst = &mut self.data[dst_range];
-            for (px, rgb) in dst
-                .chunks_exact_mut(4)
-                .zip(src[src_off..].chunks_exact(3).take(clipped.w as usize))
-            {
+            for (px, rgb) in dst.as_chunks_mut::<4>().0.iter_mut().zip(
+                src[src_off..]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .take(clipped.w as usize),
+            ) {
                 px[0] = rgb[2];
                 px[1] = rgb[1];
                 px[2] = rgb[0];
@@ -195,7 +198,7 @@ impl Framebuffer {
         let clipped = self.clip(r)?;
         for row in 0..clipped.h {
             let range = self.row_range(clipped.x, clipped.y + row, clipped.w);
-            for px in self.data[range].chunks_exact_mut(4) {
+            for px in self.data[range].as_chunks_mut::<4>().0 {
                 px[0] = bgr[0];
                 px[1] = bgr[1];
                 px[2] = bgr[2];
@@ -219,7 +222,7 @@ impl Framebuffer {
             };
             if inside_w > 0 {
                 let range = self.row_range(r.x, y, inside_w);
-                for px in self.data[range].chunks_exact(4) {
+                for px in self.data[range].as_chunks::<4>().0 {
                     out.extend_from_slice(&[px[2], px[1], px[0]]);
                 }
             }
@@ -248,8 +251,10 @@ impl Framebuffer {
             if inside_w > 0 {
                 let range = self.row_range(r.x, y, inside_w);
                 for (px, rgb) in self.data[range]
-                    .chunks_exact(4)
-                    .zip(line[..split].chunks_exact_mut(3))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(line[..split].as_chunks_mut::<3>().0.iter_mut())
                 {
                     rgb.copy_from_slice(&[px[2], px[1], px[0]]);
                 }
@@ -302,7 +307,7 @@ mod tests {
         let mut fb = Framebuffer::new(8, 8);
         let mut src = vec![0u8; 6 * 4 * 4];
         // The same black the framebuffer already holds, padding byte aside: nothing.
-        for px in src.chunks_exact_mut(4) {
+        for px in src.as_chunks_mut::<4>().0.iter_mut() {
             px[3] = 0x00;
         }
         assert_eq!(fb.apply_bgra(Rect::new(1, 1, 6, 4), &src), None);

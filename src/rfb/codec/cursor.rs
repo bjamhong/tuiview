@@ -152,7 +152,7 @@ mod tests {
 
         let image = decode(&pixels, &mask, 9, 2).await.unwrap();
 
-        let alpha: Vec<u8> = image.chunks_exact(4).map(|px| px[3]).collect();
+        let alpha: Vec<u8> = image.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
         let mut expected = vec![0u8; 9 * 2];
         expected[0] = 255; // row 0, first pixel
         expected[9 + 8] = 255; // row 1, ninth pixel -- the one in the padded byte
