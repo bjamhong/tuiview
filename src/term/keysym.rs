@@ -8,7 +8,7 @@
 use crossterm::event::{KeyCode, MediaKeyCode, ModifierKeyCode};
 
 /// Keysyms for keys that are not characters.
-mod sym {
+pub(crate) mod sym {
     pub const BACKSPACE: u32 = 0xff08;
     pub const TAB: u32 = 0xff09;
     pub const RETURN: u32 = 0xff0d;

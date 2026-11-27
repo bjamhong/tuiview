@@ -500,6 +500,38 @@ fn a_pasted_selection_goes_to_the_remote_clipboard() {
         other => panic!("unexpected request {other:?}"),
     }
 
+    // Then the remote's own paste, after the text so the server has it first: this
+    // server is no Mac, so Control and v, let go in the reverse order.
+    assert!(
+        server
+            .wait_for(Duration::from_secs(10), |r| matches!(
+                r,
+                Request::Key {
+                    keysym: 0xffe3,
+                    down: false
+                }
+            ))
+            .is_some(),
+        "the paste keys never finished: {:?}",
+        server.requests()
+    );
+    let requests = server.requests();
+    let at = requests
+        .iter()
+        .rposition(|r| matches!(r, Request::CutText(_)))
+        .unwrap();
+    let keys: Vec<(u32, bool)> = requests[at..]
+        .iter()
+        .filter_map(|r| match r {
+            Request::Key { keysym, down } => Some((*keysym, *down)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        vec![(0xffe3, true), (0x76, true), (0x76, false), (0xffe3, false)]
+    );
+
     quit(&mut term);
     term.wait(Duration::from_secs(10));
 }

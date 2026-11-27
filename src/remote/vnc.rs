@@ -897,6 +897,14 @@ impl super::Backend for VncBackend {
         }
     }
 
+    fn paste_modifier(&self) -> u32 {
+        if self.apple {
+            crate::term::keysym::sym::SUPER_L
+        } else {
+            crate::term::keysym::sym::CONTROL_L
+        }
+    }
+
     fn set_frame_rate(&self, fps: u32) {
         if let Some(link) = &self.agent {
             link.fps.store(fps, std::sync::atomic::Ordering::Relaxed);

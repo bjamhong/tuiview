@@ -273,6 +273,12 @@ pub trait Backend {
     /// The session will draw at most `fps` frames a second; a source that can send
     /// fewer may as well.
     fn set_frame_rate(&self, _fps: u32) {}
+
+    /// The modifier the remote pastes with, held around `v`: Control everywhere but a
+    /// Mac, where it is Command.
+    fn paste_modifier(&self) -> u32 {
+        crate::term::keysym::sym::CONTROL_L
+    }
 }
 
 /// Somewhere to connect to, and the credentials for it.

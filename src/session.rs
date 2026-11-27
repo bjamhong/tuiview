@@ -1790,13 +1790,16 @@ impl<B: Backend> Session<B> {
         }
     }
 
-    /// Put locally pasted text on the remote clipboard.
+    /// Paste locally pasted text on the remote: put it on the remote clipboard, then
+    /// press the remote's own paste keys, so it lands where the remote's cursor is --
+    /// which is what a paste into this pane means.
     ///
-    /// How it gets there is the backend's business -- which message, whether the text
-    /// goes now or is announced and fetched later. The one thing that belongs here is
-    /// telling the user when the remote cannot carry what they pasted, because a
-    /// substitution they were not warned about is a substitution they will find later
-    /// in whatever they pasted into.
+    /// How the text gets there is the backend's business -- which message, whether it
+    /// goes now or is announced and fetched later. The keys follow on the same
+    /// connection, so the server has the text before it sees them. The one thing that
+    /// belongs here is telling the user when the remote cannot carry what they pasted,
+    /// because a substitution they were not warned about is a substitution they will
+    /// find later in whatever they pasted into.
     async fn paste_to_remote(&mut self, text: String) -> Result<()> {
         let dropped = if self.clipboard_lossy {
             text.chars().filter(|c| (*c as u32) > 0xff).count()
@@ -1804,11 +1807,17 @@ impl<B: Backend> Session<B> {
             0
         };
         self.send(Input::Clipboard(text)).await?;
-        self.set_note(if dropped > 0 {
-            format!("pasted; {dropped} character(s) are not Latin-1 and became '?'")
-        } else {
-            "pasted to the remote clipboard".into()
-        });
+        // Nothing held here may ride along: a Shift still down would make it a
+        // different command on the remote.
+        self.release_input().await;
+        for key in paste_keys(self.backend.paste_modifier()) {
+            self.send(Input::Key(key)).await?;
+        }
+        if dropped > 0 {
+            self.set_note(format!(
+                "pasted; {dropped} character(s) are not Latin-1 and became '?'"
+            ));
+        }
         Ok(())
     }
 
@@ -1832,6 +1841,29 @@ impl<B: Backend> Session<B> {
         // back -- the same repair the menu asks for when it is dismissed.
         self.toast.show(note);
     }
+}
+
+/// The remote's paste: `modifier` down, `v` down and up, `modifier` up.
+fn paste_keys(modifier: u32) -> [Key; 4] {
+    const V: u32 = 0x76;
+    [
+        Key {
+            keysym: modifier,
+            down: true,
+        },
+        Key {
+            keysym: V,
+            down: true,
+        },
+        Key {
+            keysym: V,
+            down: false,
+        },
+        Key {
+            keysym: modifier,
+            down: false,
+        },
+    ]
 }
 
 /// The round trip for the status line, or dashes while it is unknown.
