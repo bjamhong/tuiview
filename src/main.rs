@@ -143,6 +143,7 @@ fn run(args: &Args) -> Result<()> {
         .enable_all()
         .build()
         .context("failed to start the async runtime")?;
+    let agent = agent_host(args, &target);
     let mut vnc = remote::vnc::Vnc::new(
         addr,
         password,
@@ -157,8 +158,49 @@ fn run(args: &Args) -> Result<()> {
     )
     .with_account(user, known_hosts, !args.no_keychain)?
     .remembering(target.hosts, target.tailnet.then(|| target.label.clone()))
-    .with_agent(args.agent.clone());
+    .with_agent(agent);
     runtime.block_on(session::run(args, &caps, &guard, &mut vnc))
+}
+
+/// Where to start tuiview-agent: `--agent` if given, nothing with `--no-agent`, and
+/// otherwise the Mac's own name, logged in to as the account Screen Sharing uses.
+fn agent_host(args: &Args, target: &Target) -> Option<String> {
+    if args.no_agent {
+        return None;
+    }
+    args.agent
+        .clone()
+        .or_else(|| default_agent_host(&target.label, target.user.as_deref()))
+}
+
+/// `user@host` from what the Mac is called here: the name without a display or port
+/// after it. `None` for anything SSH would not take as a destination.
+fn default_agent_host(label: &str, user: Option<&str>) -> Option<String> {
+    let name = label.strip_prefix("vnc://").unwrap_or(label);
+    let (named_user, host) = match name.split_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, name),
+    };
+    // One colon is a display or a port; more is an IPv6 address, kept whole.
+    let host = match host.matches(':').count() {
+        1 => host.split(':').next().unwrap_or(host),
+        _ => host,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ok = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'))
+    };
+    if !ok(host) {
+        return None;
+    }
+    match named_user.or(user) {
+        Some(user) if ok(user) && !user.contains(':') => Some(format!("{user}@{host}")),
+        Some(_) => None,
+        None => Some(host.to_string()),
+    }
 }
 
 /// The machine to connect to, and what is known about it.
@@ -528,4 +570,42 @@ fn init_logging(args: &Args) {
         .with_writer(file)
         .with_ansi(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_agent_host;
+
+    #[test]
+    fn the_agent_is_tried_on_the_macs_own_name_as_its_account() {
+        assert_eq!(
+            default_agent_host("studio", Some("mac")).as_deref(),
+            Some("mac@studio")
+        );
+        assert_eq!(
+            default_agent_host("studio", None).as_deref(),
+            Some("studio")
+        );
+        assert_eq!(
+            default_agent_host("studio.tailnet.ts.net:5900", Some("mac")).as_deref(),
+            Some("mac@studio.tailnet.ts.net")
+        );
+        assert_eq!(
+            default_agent_host("vnc://ann@mini.local", Some("mac")).as_deref(),
+            Some("ann@mini.local"),
+            "the account in the name wins"
+        );
+        assert_eq!(
+            default_agent_host("fd7a::1", None).as_deref(),
+            Some("fd7a::1")
+        );
+    }
+
+    #[test]
+    fn nothing_ssh_could_mistake_for_an_option_or_a_command() {
+        assert_eq!(default_agent_host("-oProxyCommand=x", None), None);
+        assert_eq!(default_agent_host("mini", Some("-x")), None);
+        assert_eq!(default_agent_host("mini;rm", None), None);
+        assert_eq!(default_agent_host("", Some("mac")), None);
+    }
 }

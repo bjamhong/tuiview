@@ -114,7 +114,7 @@ Whatever the device, a tile goes to the terminal only if its pixels changed: a M
 often re-sends more of the screen than changed. The log gets a line every 30 s of
 frames, tiles and bytes sent, which is the way to see where a phone's data went.
 
-### A faster path: tuiview-agent (experimental)
+### A faster path: tuiview-agent
 
 Apple's standard Screen Sharing compresses every changed pixel in software, one request
 at a time: about 30 frames a second for a moving browser page, and under 3 for a
@@ -124,8 +124,14 @@ encoder, and hands it to tuiview, which decodes it with VideoToolbox. On the sam
 mini that is 55-57 frames a second for the browser page at about 0.5 Mbit/s, and the
 video's own 30 for the full-screen one.
 
+tuiview tries the agent by default, over SSH to the Mac's own name as the account
+Screen Sharing logs in as (`tuiview mini` as `mac` tries `ssh mac@mini`). A Mac
+without the agent, or without SSH, keeps Screen Sharing's picture, as before.
+
 ```
-tuiview mini --agent mini     # the second name is an SSH destination for the same Mac
+tuiview mini                          # agent if it is there, Screen Sharing if not
+tuiview mini --agent admin@mini.lan   # a different SSH destination for the same Mac
+tuiview mini --no-agent               # Screen Sharing's picture only
 ```
 
 Screen Sharing stays connected beside it, for the keyboard, the pointer, the clipboard
@@ -154,7 +160,7 @@ and no Screen Sharing, so they leave the Mac's lock and anyone viewing it alone.
 ```
 tuiview --agent mini --screenshot shot.png        # lossless PNG of the whole screen
 tuiview --agent mini --bench 10 --scene stripes   # measure the picture path for 10 s
-tuiview mini --agent mini --stats frames.jsonl    # a session, recording every frame
+tuiview mini --stats frames.jsonl                 # a session, recording every frame
 ```
 
 `--screenshot` saves the screen at full resolution, whatever the pane shows, readable

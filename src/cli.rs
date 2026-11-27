@@ -91,9 +91,15 @@ pub struct Args {
 
     /// Take the picture from tuiview-agent, started on this SSH destination: hardware
     /// video at up to 60 fps. Screen Sharing still carries the keyboard, the pointer
-    /// and the display's size, and takes the picture back if the agent's stops.
+    /// and the display's size, and takes the picture back if the agent's stops. Tried
+    /// by default on the Mac's own name, as the account Screen Sharing logs in as;
+    /// a Mac without the agent, or without SSH, just keeps Screen Sharing's picture.
     #[arg(long, value_name = "SSH_HOST")]
     pub agent: Option<String>,
+
+    /// Take the picture from Screen Sharing only, without trying tuiview-agent.
+    #[arg(long, conflicts_with = "agent")]
+    pub no_agent: bool,
 
     /// Save a lossless PNG of the whole screen to PATH through tuiview-agent (needs
     /// --agent), readable only by you, and exit. No Screen Sharing connection: the
