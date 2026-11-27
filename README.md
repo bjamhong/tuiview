@@ -16,6 +16,9 @@ It needs a terminal that speaks the Kitty graphics protocol: Rex, Ghostty, kitty
 WezTerm do; macOS Terminal does not, and tmux does not pass the images through. Run
 `tuiview --print-caps` to see what your terminal supports.
 
+**Setting up:** [SETUP.md](SETUP.md) has every step on both Macs, each with a check,
+written so a person or a coding agent can follow it.
+
 ## Where it comes from
 
 tuiview is [desktui](https://github.com/mishushakov/desktui) (MIT, Mish Ushakov) with
@@ -144,15 +147,12 @@ which starts it with `open` in the Mac's login session and joins its Unix socket
 agent takes one viewer running as the same user and exits when that viewer goes. SSH
 does the authentication and the encryption.
 
-**Setting it up.** On the Mac that views: create a code-signing identity named
-`tuiview agent signing` in the login keychain (a self-signed certificate is enough) and
-run `agent/build.sh`. macOS grants Screen Recording to a signature, so signing every
-build with the same key keeps the grant across updates. Copy
-`target/agent/tuiview-agent.app` to `~/Applications` on the Mac being viewed, then run
-`open ~/Applications/tuiview-agent.app --args --request-permissions` there and allow
-Screen Recording (and Accessibility, for later). Run it with `open`, never directly over
-SSH: macOS would then ask on behalf of SSH, and a permission granted to SSH reaches
-every SSH session.
+**Setting it up** is part 2 of [SETUP.md](SETUP.md): `agent/signing-identity.sh` once,
+then `agent/install.sh ACCOUNT@NAME`, and a click to allow Screen Recording on that
+Mac. macOS grants Screen Recording to a signature, so every build is signed with the
+same identity to keep the grant across updates. The agent is always started with
+`open`, never directly over SSH: macOS would then ask on behalf of SSH, and a
+permission granted to SSH reaches every SSH session.
 
 **Screenshots, benchmarks and diagnosis.** These use the agent on its own: no terminal
 and no Screen Sharing, so they leave the Mac's lock and anyone viewing it alone.
@@ -229,8 +229,9 @@ since a tap arrives as a click. See
 
 ```
 cargo build --release      # ./target/release/tuiview
-cargo install --path .     # into ~/.cargo/bin
-cargo test
+cargo install --path . --locked
+make check                 # fmt, clippy and the tests
+agent/build.sh             # the agent, into target/agent (see SETUP.md, part 2)
 ```
 
 ## License
