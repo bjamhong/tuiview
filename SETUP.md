@@ -121,6 +121,43 @@ tuiview reaches the agent as `ACCOUNT@NAME`, the account Screen Sharing logs in 
 the name you gave tuiview. If SSH needs another destination, give it with
 `tuiview NAME --agent DESTINATION`. `--no-agent` leaves the agent out.
 
+## Part 3: the Mac's shortcuts, in Rex (optional)
+
+Rex keeps some keys for itself (Cmd+C copies, Cmd+A selects all) and rewrites others
+for shells (Option+Left becomes Option+B), so tuiview never sees them.
+`rex/tuiview-keys.lua` makes Rex pass them to tuiview, as pressed, when the focused
+pane is running tuiview, and leaves every other pane as it was. Other terminals don't
+need this.
+
+### 9. Load it from Rex's config, on the viewing Mac
+
+Add this to `~/.config/rex/init.lua` (make the file if there is none), with the path
+to your clone, then reload:
+
+```lua
+-- >>> tuiview keys >>>
+do
+  local path = os.getenv("HOME") .. "/dev/tuiview/rex/tuiview-keys.lua"
+  local chunk, err = loadfile(path)
+  if chunk then chunk() else rex.log("warn", "tuiview keys: " .. tostring(err)) end
+end
+-- <<< tuiview keys <<<
+```
+
+```sh
+rex config reload
+```
+
+Check: `rex keymap | grep tuiview_copy` shows Cmd+C bound to it. In a tuiview pane,
+Cmd+A selects everything on the Mac and Option+Left jumps back a word; in any other
+pane they do what they did before.
+
+If the file binds `cmd+c` itself (Ghostty's migrated `rex.bind("cmd+c", "pane.copy")`
+does), put this block after it, or remove that line: the later binding wins.
+
+To add a key, add a line to `keys` in `rex/tuiview-keys.lua` and reload. To remove
+all of it, delete the block from `init.lua` and reload.
+
 ## Updating
 
 ```sh
@@ -139,6 +176,7 @@ On the viewing Mac:
 
 ```sh
 cargo uninstall tuiview
+# and the tuiview keys block in ~/.config/rex/init.lua, if you added it (part 3)
 rm -rf ~/.config/tuiview ~/Library/Logs/tuiview
 security delete-generic-password -s tuiview          # the saved password, if any
 security delete-certificate -c "tuiview agent signing"   # the signing identity

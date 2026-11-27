@@ -203,7 +203,9 @@ tuiview's own keys follow `Ctrl+]`: then `p` opens the menu, and `q` or `Ctrl+Q`
 (Control can stay held for both). `Ctrl+]` alone only lights **● CMD** while it waits for
 the next key. Everything else goes to the remote, `Ctrl+A` and `Ctrl+C` included, so
 nothing typed for the Mac closes tuiview by accident; pressing `Ctrl+]` twice sends one.
-`--prefix a` puts the prefix back on `Ctrl+A`. The status line shows how many pictures
+`--prefix a` puts the prefix back on `Ctrl+A`. In Rex, which keeps Cmd+C, Cmd+A and
+Option+arrows for itself, `rex/tuiview-keys.lua` passes them to the Mac in tuiview
+panes (SETUP.md, part 3). The status line shows how many pictures
 arrived in the last second and the round trip; its **−** and **+** zoom, and its
 `ctrl+] p` opens the menu, which on a phone (Rex's app) is the way in since a tap
 arrives as a click. [UPSTREAM-README.md](UPSTREAM-README.md#keys) has the rest, written
