@@ -805,6 +805,23 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_then_ctrl_q_quits_and_ctrl_c_alone_goes_to_the_remote() {
+        // Holding Control through both keys is the easy way to type the pair, and the
+        // way to leave that cannot stop a program on the remote by accident: Ctrl+C on
+        // its own is the remote's, as any key outside the prefix window is.
+        let mut input = InputMapper::new('a', false, true);
+        input.on_key(ctrl('a', KeyEventKind::Press));
+        assert_eq!(
+            input.on_key(ctrl('q', KeyEventKind::Press)),
+            KeyOutcome::Local(Command::Quit)
+        );
+        let KeyOutcome::Keys(keys) = input.on_key(ctrl('c', KeyEventKind::Press)) else {
+            panic!("Ctrl+C must reach the remote");
+        };
+        assert!(keys.iter().any(|k| k.keysym == 0x63 && k.down), "{keys:?}");
+    }
+
+    #[test]
     fn an_unbound_key_in_the_prefix_window_does_nothing() {
         let mut input = InputMapper::new('a', true, true);
         input.on_key(ctrl('a', KeyEventKind::Press));
