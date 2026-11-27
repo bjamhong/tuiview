@@ -160,7 +160,7 @@ impl InputMapper {
     /// Is this the prefix key itself?
     fn is_prefix(&self, ev: &KeyEvent) -> bool {
         matches!(ev.code, KeyCode::Char(c)
-            if c.to_ascii_lowercase() == self.prefix
+            if (c.to_ascii_lowercase() == self.prefix || legacy_control(self.prefix) == Some(c))
                 && ev.modifiers.contains(KeyModifiers::CONTROL))
     }
 
@@ -515,6 +515,19 @@ fn button_bit(b: MouseButton) -> u8 {
     }
 }
 
+/// How a terminal without the Kitty keyboard protocol reports Control with one of the
+/// four symbols that share a control byte with a digit: Ctrl+] is byte 0x1d, which is
+/// also Ctrl+5, and crossterm names it the digit.
+fn legacy_control(c: char) -> Option<char> {
+    match c {
+        '\\' => Some('4'),
+        ']' => Some('5'),
+        '^' => Some('6'),
+        '_' => Some('7'),
+        _ => None,
+    }
+}
+
 /// The command bound to a key in the prefix window.
 fn command_for(code: KeyCode) -> Option<Command> {
     Some(match code {
@@ -802,6 +815,32 @@ mod tests {
         assert!(!events[3].down);
         // And nothing is left held afterwards.
         assert!(input.release_all().is_empty());
+    }
+
+    #[test]
+    fn ctrl_bracket_is_the_prefix_whichever_way_the_terminal_says_it() {
+        for kitty in [true, false] {
+            for ev in [
+                // The Kitty keyboard protocol names the key.
+                ctrl(']', KeyEventKind::Press),
+                // A plain terminal sends byte 0x1d, which crossterm calls Ctrl+5.
+                ctrl('5', KeyEventKind::Press),
+            ] {
+                let mut input = InputMapper::new(']', kitty, true);
+                assert_eq!(input.on_key(ev), KeyOutcome::Ignored);
+                assert!(input.is_armed(), "{ev:?} should arm the prefix");
+                assert_eq!(
+                    input.on_key(ctrl('q', KeyEventKind::Press)),
+                    KeyOutcome::Local(Command::Quit)
+                );
+            }
+        }
+        // And Ctrl+A is an ordinary key again: start of line, on the remote.
+        let mut input = InputMapper::new(']', false, true);
+        assert!(matches!(
+            input.on_key(ctrl('a', KeyEventKind::Press)),
+            KeyOutcome::Keys(_)
+        ));
     }
 
     #[test]

@@ -1638,7 +1638,7 @@ impl<B: Backend> Session<B> {
         let zoom = format!("{}%", self.zoom);
         let cols = self.metrics.cols;
 
-        // Zoom as buttons as well as keys: on a phone there is no Ctrl+A to press, but a
+        // Zoom as buttons as well as keys: on a phone there is no Ctrl+] to press, but a
         // tap on the status line arrives as a click. The menu's binding is a button too.
         //
         // A line too narrow for everything sheds, in order: the word after the menu's

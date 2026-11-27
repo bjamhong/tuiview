@@ -95,9 +95,9 @@ pub fn start_with_env(
     (server, term)
 }
 
-/// Quit through the prefix: Ctrl+A then q.
+/// Quit through the prefix: Ctrl+] then q.
 pub fn quit(term: &mut FakeTerm) {
-    term.send(&[0x01]);
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"q");
 }

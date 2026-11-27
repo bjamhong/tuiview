@@ -259,8 +259,8 @@ fn the_statistics_say_what_the_other_end_is_doing() {
     );
     assert_drew(&term, Duration::from_secs(10));
 
-    // Ctrl+A then c turns the figures on.
-    term.send(&[0x01]);
+    // Ctrl+] then c turns the figures on.
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"c");
     assert!(

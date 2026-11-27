@@ -92,7 +92,7 @@ maximum when it makes the display and ignores later requests past it, which with
 pane's own size as the maximum stopped the display from ever growing again.
 
 Zoom changes how big the Mac's interface looks, the way Cmd-plus and Cmd-minus do in a
-browser: `Ctrl+A` then `+` makes it bigger, `-` makes it smaller for more room, and
+browser: `Ctrl+]` then `+` makes it bigger, `-` makes it smaller for more room, and
 `0` goes back to actual size (or start with `--zoom 125`). Zooming out asks for a
 desktop larger than the pane and shrinks it to fit; zooming in asks for a smaller one
 and enlarges it, which is softer. Zoom works with any server that can resize, not
@@ -199,12 +199,15 @@ tuiview vnc://mac@mini.local --any-network
 tuiview mac@mini --view-only           # look, don't touch
 ```
 
-`Ctrl+A` then `p` opens the menu, and `q` or `Ctrl+Q` quits. `Ctrl+C` on its own goes to
-the remote, like every key outside `Ctrl+A`'s, so it never closes tuiview by accident. The status line shows how many pictures
+tuiview's own keys follow `Ctrl+]`: then `p` opens the menu, and `q` or `Ctrl+Q` quits
+(Control can stay held for both). `Ctrl+]` alone only lights **● CMD** while it waits for
+the next key. Everything else goes to the remote, `Ctrl+A` and `Ctrl+C` included, so
+nothing typed for the Mac closes tuiview by accident; pressing `Ctrl+]` twice sends one.
+`--prefix a` puts the prefix back on `Ctrl+A`. The status line shows how many pictures
 arrived in the last second and the round trip; its **−** and **+** zoom, and its
-`ctrl+a p` opens the menu, which on a phone (Rex's app) is the way in
-since a tap arrives as a click. See
-[UPSTREAM-README.md](UPSTREAM-README.md#keys) for the rest.
+`ctrl+] p` opens the menu, which on a phone (Rex's app) is the way in since a tap
+arrives as a click. [UPSTREAM-README.md](UPSTREAM-README.md#keys) has the rest, written
+for desktui's `Ctrl+A`.
 
 ### Limits
 

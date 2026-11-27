@@ -102,8 +102,8 @@ fn the_command_menu_holds_the_focus_until_escape() {
     let (server, mut term) = start(Resize::Accept, (1024, 768));
     assert_pixel_exact(&term, Duration::from_secs(10));
 
-    // Ctrl+A then p raises it.
-    term.send(&[0x01]);
+    // Ctrl+] then p raises it.
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"p");
     assert!(
@@ -187,8 +187,8 @@ fn clicking_a_scaling_option_selects_that_one() {
         tail(&term.output())
     );
 
-    // Ctrl+A then p raises the menu.
-    term.send(&[0x01]);
+    // Ctrl+] then p raises the menu.
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"p");
     assert!(
@@ -278,8 +278,8 @@ fn clicking_the_close_button_puts_the_notification_away() {
     let (server, mut term) = start(Resize::Accept, (1024, 768));
     assert_drew(&term, Duration::from_secs(10));
 
-    // Ctrl+A then f asks for a full refresh, which is the shortest way to a note.
-    term.send(&[0x01]);
+    // Ctrl+] then f asks for a full refresh, which is the shortest way to a note.
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"f");
     assert!(
@@ -359,7 +359,7 @@ fn the_close_button_answers_while_the_menu_is_up() {
     let (_server, mut term) = start(Resize::Accept, (1024, 768));
     assert_drew(&term, Duration::from_secs(10));
 
-    term.send(&[0x01]);
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"p");
     assert!(
@@ -369,7 +369,7 @@ fn the_close_button_answers_while_the_menu_is_up() {
     );
 
     // A local command still works with the menu up, and this one puts a note on screen.
-    term.send(&[0x01]);
+    term.send(&[0x1d]);
     std::thread::sleep(Duration::from_millis(50));
     term.send(b"f");
     assert!(

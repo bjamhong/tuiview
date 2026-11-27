@@ -75,7 +75,7 @@ pub struct Args {
     /// How big the remote interface looks, as a percentage, where the server can
     /// resize to the terminal (`--scale native`): above 100 asks for a smaller
     /// desktop and enlarges it, below 100 a larger one shrunk to fit, for more room.
-    /// `Ctrl+A` then `+`, `-` or `0` changes it while connected.
+    /// `Ctrl+]` then `+`, `-` or `0` changes it while connected.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(25..=400), value_name = "PERCENT")]
     pub zoom: u16,
 
@@ -148,7 +148,9 @@ pub struct Args {
     pub no_push: bool,
 
     /// Local command prefix key, as a single character interpreted as Ctrl+<char>.
-    #[arg(long, default_value = "a", value_name = "CHAR")]
+    /// Ctrl+] by default: shells and editors leave it alone, so Ctrl+A (start of line)
+    /// and the rest reach the remote.
+    #[arg(long, default_value = "]", value_name = "CHAR")]
     pub prefix: char,
 
     /// Reconnect automatically, with backoff, when the session drops.
