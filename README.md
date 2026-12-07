@@ -117,6 +117,23 @@ Whatever the device, a tile goes to the terminal only if its pixels changed: a M
 often re-sends more of the screen than changed. The log gets a line every 30 s of
 frames, tiles and bytes sent, which is the way to see where a phone's data went.
 
+### Keeping a Mac unlocked without a viewer: `tuiview keep`
+
+A Mac unlocked through Screen Sharing locks again when its last Screen Sharing session ends, which is when
+tuiview quits, and a locked Mac refuses its apps' input to agents. `keep` starts one more session, from the Mac
+to itself, that draws nothing:
+
+```
+tuiview keep mini        # is the keeper on, and is the Mac locked?
+tuiview keep mini on     # hold it unlocked until `off` (the Mac must be unlocked now: it never unlocks)
+tuiview keep mini off    # stop; the Mac locks
+```
+
+`on` copies tuiview to the Mac's `~/.local/bin` if needed and sends the Mac's password from this computer's
+keychain over SSH to the keeper's standard input. The keeper keeps it in memory only, so nothing on the Mac holds
+it on disk or on a command line. It does not restart with the Mac; after a restart the Mac is locked until
+someone unlocks it. The keeper's log is `~/Library/Logs/tuiview/keep.log` on the Mac.
+
 ### A faster path: tuiview-agent
 
 Apple's standard Screen Sharing compresses every changed pixel in software, one request
