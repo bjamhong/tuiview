@@ -6,6 +6,7 @@ mod bench;
 mod cli;
 mod device;
 mod hosts;
+mod keep;
 mod remote;
 mod render;
 mod rfb;
@@ -24,6 +25,11 @@ use cli::Args;
 use term::{Metrics, TerminalGuard, caps};
 
 fn main() -> std::process::ExitCode {
+    // `tuiview keep NAME [on|off]`: its own small command (see keep.rs).
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("keep") {
+        return keep::main(&argv[2..]);
+    }
     let args = Args::parse();
     init_logging(&args);
     if let Some(path) = &args.stats
