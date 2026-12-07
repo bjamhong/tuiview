@@ -75,6 +75,40 @@ pub fn keysym_for_char(c: char) -> u32 {
     }
 }
 
+/// What Shift makes of a key on a US keyboard.
+///
+/// A terminal reports Shift+2 as the key `2` with a Shift flag, and a Mac's Screen
+/// Sharing then types a `2` however Shift is held. Naming the character the key
+/// types (`@`) is what makes it arrive. The same holds for a letter: Shift+a is the
+/// key `a` with a Shift flag, and arrives as `a` (seen through Rex's `send-key`).
+pub fn us_shifted(c: char) -> Option<char> {
+    Some(match c {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        'a'..='z' => c.to_ascii_uppercase(),
+        _ => return None,
+    })
+}
+
 /// The keysym for a terminal key, or `None` for something unrepresentable.
 pub fn keysym(code: KeyCode) -> Option<u32> {
     Some(match code {
@@ -213,6 +247,19 @@ mod tests {
         assert_eq!(keysym(KeyCode::Home), Some(0xff50));
         assert_eq!(keysym(KeyCode::End), Some(0xff57));
         assert_eq!(keysym(KeyCode::Up), Some(0xff52));
+    }
+
+    #[test]
+    fn shifted_keys_follow_a_us_keyboard() {
+        assert_eq!(us_shifted('2'), Some('@'));
+        assert_eq!(us_shifted('1'), Some('!'));
+        assert_eq!(us_shifted('0'), Some(')'));
+        assert_eq!(us_shifted('/'), Some('?'));
+        assert_eq!(us_shifted('\\'), Some('|'));
+        assert_eq!(us_shifted('a'), Some('A'));
+        assert_eq!(us_shifted('z'), Some('Z'));
+        assert_eq!(us_shifted('A'), None);
+        assert_eq!(us_shifted('@'), None);
     }
 
     #[test]

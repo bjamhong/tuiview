@@ -22,7 +22,7 @@ use crossterm::event::{
 };
 
 use super::Metrics;
-use super::keysym::{bitmask, keysym};
+use super::keysym::{bitmask, keysym, keysym_for_char, us_shifted};
 use crate::cli::ScaleMode;
 use crate::remote::{Key, Pointer};
 use crate::render::Layout;
@@ -223,7 +223,7 @@ impl InputMapper {
             return KeyOutcome::Ignored;
         };
         let mut out = Vec::new();
-        self.release(&mut out, sym);
+        self.release_key(&mut out, ev.code, sym);
         if out.is_empty() {
             KeyOutcome::Ignored
         } else {
@@ -247,6 +247,7 @@ impl InputMapper {
         let Some(sym) = keysym(ev.code) else {
             return KeyOutcome::Ignored;
         };
+        let sym = shifted_sym(ev.code, ev.modifiers).unwrap_or(sym);
         let mut out = Vec::new();
 
         // A terminal that cannot report modifier keys in their own right leaves us
@@ -269,7 +270,7 @@ impl InputMapper {
                 }
             }
             KeyEventKind::Release => {
-                self.release(&mut out, sym);
+                self.release_key(&mut out, ev.code, sym);
                 if self.expect_releases {
                     // A modifier pressed for this key goes with it, or every later
                     // click would carry it.
@@ -328,6 +329,17 @@ impl InputMapper {
             keysym: sym,
             down: true,
         });
+    }
+
+    /// Release a key. Shift may have been let go before the key, so a key that went
+    /// down as its shifted character (`@`) is released as that too.
+    fn release_key(&mut self, out: &mut Vec<Key>, code: KeyCode, sym: u32) {
+        self.release(out, sym);
+        if let KeyCode::Char(c) = code
+            && let Some(shifted) = us_shifted(c)
+        {
+            self.release(out, keysym_for_char(shifted));
+        }
     }
 
     /// Release a key, but only if we told the server it was down.
@@ -518,6 +530,20 @@ fn button_bit(b: MouseButton) -> u8 {
 /// How a terminal without the Kitty keyboard protocol reports Control with one of the
 /// four symbols that share a control byte with a digit: Ctrl+] is byte 0x1d, which is
 /// also Ctrl+5, and crossterm names it the digit.
+/// The keysym to send for a character typed with Shift: the character the key makes
+/// (see [`us_shifted`]). Not with Control, Alt or Super, where the key is a shortcut.
+fn shifted_sym(code: KeyCode, mods: KeyModifiers) -> Option<u32> {
+    let KeyCode::Char(c) = code else {
+        return None;
+    };
+    let others =
+        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META;
+    if !mods.contains(KeyModifiers::SHIFT) || mods.intersects(others) {
+        return None;
+    }
+    us_shifted(c).map(keysym_for_char)
+}
+
 fn legacy_control(c: char) -> Option<char> {
     match c {
         '\\' => Some('4'),
@@ -616,6 +642,65 @@ mod tests {
     }
 
     #[test]
+    fn shift_2_types_an_at_sign() {
+        let mut input = InputMapper::new('a', true, true);
+        let shift = |kind| key(KeyCode::Char('2'), kind, KeyModifiers::SHIFT);
+        let KeyOutcome::Keys(down) = input.on_key(shift(KeyEventKind::Press)) else {
+            panic!("expected key events");
+        };
+        assert_eq!(
+            down.last().map(|k| (k.keysym, k.down)),
+            Some((0x40, true)),
+            "{down:?}"
+        );
+        let KeyOutcome::Keys(up) = input.on_key(shift(KeyEventKind::Release)) else {
+            panic!("expected key events");
+        };
+        assert!(
+            up.contains(&Key {
+                keysym: 0x40,
+                down: false
+            }),
+            "{up:?}"
+        );
+    }
+
+    #[test]
+    fn at_sign_is_released_even_if_shift_went_up_first() {
+        let mut input = InputMapper::new('a', true, true);
+        input.on_key(key(
+            KeyCode::Char('2'),
+            KeyEventKind::Press,
+            KeyModifiers::SHIFT,
+        ));
+        let KeyOutcome::Keys(up) = input.on_key(release(KeyCode::Char('2'))) else {
+            panic!("expected key events");
+        };
+        assert!(
+            up.contains(&Key {
+                keysym: 0x40,
+                down: false
+            }),
+            "{up:?}"
+        );
+        assert!(input.release_all().is_empty(), "nothing is left held");
+    }
+
+    #[test]
+    fn shortcuts_keep_the_key_itself() {
+        let mut input = InputMapper::new('a', true, true);
+        let KeyOutcome::Keys(down) = input.on_key(key(
+            KeyCode::Char('2'),
+            KeyEventKind::Press,
+            KeyModifiers::SHIFT | KeyModifiers::SUPER,
+        )) else {
+            panic!("expected key events");
+        };
+        assert!(down.iter().any(|k| k.keysym == 0x32 && k.down), "{down:?}");
+        assert!(!down.iter().any(|k| k.keysym == 0x40), "{down:?}");
+    }
+
+    #[test]
     fn a_terminal_without_releases_gets_a_synthesised_one() {
         let mut input = InputMapper::new('a', false, true);
         let KeyOutcome::Keys(events) = input.on_key(press(KeyCode::Char('x'))) else {
@@ -637,7 +722,8 @@ mod tests {
         )) else {
             panic!("expected key events");
         };
-        // Shift down, c down, c up. Shift stays down until it is reported gone.
+        // Shift down, C down, C up (the capital: Shift+c arrives as `c` otherwise).
+        // Shift stays down until it is reported gone.
         assert_eq!(
             events[0],
             Key {
@@ -645,7 +731,7 @@ mod tests {
                 down: true
             }
         );
-        assert_eq!(events[1].keysym, 0x63);
+        assert_eq!(events[1].keysym, 0x43);
         assert!(!events[2].down);
 
         // Now without shift: it has to be released.
