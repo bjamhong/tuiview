@@ -55,7 +55,7 @@ const MAX_PRELUDE_MESSAGES: usize = 64;
 pub const FULL_REQUEST_PATIENCE: Duration = Duration::from_secs(4);
 
 /// How long a full request may go without a single pixel before the Mac is taken to have
-/// lost its screen capture for this session. A Mac mini on macOS 15.6, asked for a new
+/// lost its screen capture for this session. A Mac mini, asked for a new
 /// display 7 ms after finishing the last one, went on sending pointer shapes and
 /// accepting requests with "screenptr not set" in its log, and never sent a picture again
 /// until the viewer reconnected.
@@ -64,7 +64,7 @@ pub const CAPTURE_STALL: Duration = Duration::from_secs(10);
 /// The largest size, in pixels, every virtual display request says the display may
 /// grow to. macOS fixes a virtual display's maximum when it makes it (Open Screen
 /// Sharing: the agent passes it on as `maximumSizeInPixels`) and ignores later
-/// requests beyond it: a Mac mini on macOS 15.6 made a 640x368 display and then answered nothing to
+/// requests beyond it: a Mac mini made a 640x368 display and then answered nothing to
 /// 800x944, nor to 1920x1080 to put it back. 5K leaves room for any pane and for
 /// zooming out.
 pub const MAX_DISPLAY: (u32, u32) = (5120, 2880);
@@ -74,7 +74,7 @@ pub const MAX_DISPLAY: (u32, u32) = (5120, 2880);
 pub const MIN_DISPLAY: (u16, u16) = (320, 240);
 
 /// The size a Mac will make a virtual display of: it rounds each side down to a
-/// multiple of 8 (asked for 540x1044, macOS 15.6 made 536x1040).
+/// multiple of 8 (asked for 540x1044, macOS made 536x1040).
 pub fn display_size(want: (u16, u16)) -> (u16, u16) {
     let snap = |v: u16, min: u16| (v.max(min) / 8) * 8;
     (snap(want.0, MIN_DISPLAY.0), snap(want.1, MIN_DISPLAY.1))

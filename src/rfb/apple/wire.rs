@@ -348,7 +348,7 @@ pub fn set_display_configuration(
 
 /// SetDisplay (0x0d): show only display `id`, or every display with 0. Layout as
 /// Open Screen Sharing describes it: `u8 0x0d, u8 (id == 0), u16 0, u32 id`. Not
-/// sent yet: on macOS 15.6 a virtual display replaces the main one, so there is
+/// sent yet: a virtual display replaces the main one, so there is
 /// only ever one to show.
 #[allow(dead_code)]
 pub fn select_display(id: u32) -> [u8; 8] {

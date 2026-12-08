@@ -79,7 +79,7 @@ every request, and a Mac mini hung up after about 25 of them in 7 seconds. After
 Mac answers one, tuiview waits a second before the next: asked again 7 ms after a
 resize, a Mac mini's screen capture for the session broke, sending a sheared picture
 and then nothing, until the viewer reconnected. If a Mac sends no picture at all for
-10 s after being asked for the whole screen, tuiview reconnects. macOS 15.6
+10 s after being asked for the whole screen, tuiview reconnects. macOS
 replaces its main display with the virtual one: windows move onto it, and every viewer
 sees that size. After the last viewer leaves it can keep that size for a while (on a
 Mac mini, from about a minute to eight minutes) before going back to its own, so on the
@@ -245,7 +245,7 @@ for desktui's `Ctrl+A`.
   login, host key pinning, wrong passwords, the encrypted session, a rekey inside it,
   zlib rectangles, Apple's cursor, the clipboard both ways, and a virtual display
   request (`src/rfb/apple/fake_mac.rs`).
-* A real Mac on macOS 15.6: login, the picture at Fit, and a virtual display request
+* A real Mac: login, the picture at Fit, and a virtual display request
   that replaced its main display with one of the size asked for.
 
 ## Building

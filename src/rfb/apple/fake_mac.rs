@@ -7,7 +7,7 @@
 //! and its record layer is a second implementation of the AES-CBC framing. A
 //! client that agrees with it has had every formula checked from the other side.
 //! What a real Mac does that this cannot show is settled by the live run against
-//! a Mac mini on macOS 15.6.
+//! a Mac mini.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -409,7 +409,7 @@ fn is_request(body: &[u8], incremental: u8) -> bool {
 async fn serve(mut s: DuplexStream, password: &'static str, seen: Arc<Mutex<Seen>>) {
     s.write_all(b"RFB 003.889\n").await.unwrap();
     seen.lock().unwrap().client_banner = read_n(&mut s, 12).await;
-    // What a Mac mini on macOS 15.6 offers.
+    // What a Mac mini offers.
     s.write_all(&[4, 30, 33, 36, 35]).await.unwrap();
     let first = read_n(&mut s, 1 + 14).await;
     assert_eq!(first[0], 33, "type 33 chosen");
@@ -546,7 +546,7 @@ async fn serve(mut s: DuplexStream, password: &'static str, seen: Arc<Mutex<Seen
     let resize = seen.lock().unwrap().resize;
     if resize {
         // A virtual display of the size asked for replaces the main one, as on
-        // macOS 15.6, and the Mac says so with a desktop size.
+        // macOS, and the Mac says so with a desktop size.
         let m = read_until(&mut s, &mut rx, &seen, |b| b[0] == 0x1d).await;
         let word = |o: usize| u32::from_be_bytes(m[o..o + 4].try_into().unwrap());
         let (pixels, points) = ((word(168), word(172)), (word(176), word(180)));

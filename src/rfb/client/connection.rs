@@ -269,7 +269,7 @@ impl VncInner {
             .send(VncEvent::SetResolution((width, height).into()))
             .await?;
         // A Mac resizes by making a virtual display of the size asked for
-        // (SetDisplayConfiguration); macOS 15.6 replaces its main display with it for
+        // (SetDisplayConfiguration); macOS replaces its main display with it for
         // as long as a viewer is connected. Saying so the way ExtendedDesktopSize
         // would is what lets the session ask for its own size.
         output_tx
@@ -643,7 +643,7 @@ impl VncClient {
     /// Stop the engine and release its tasks.
     ///
     /// A Mac this session gave a virtual display is first put back to its home size:
-    /// macOS 15.6 keeps the last virtual display's size after the last viewer leaves.
+    /// macOS keeps the last virtual display's size after the last viewer leaves.
     pub async fn close(&self) {
         let mut inner = self.inner.lock().await;
         inner.restore_mac_display().await;

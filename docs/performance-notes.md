@@ -8,7 +8,7 @@ Apple's protocol or tuiview's own code, and how to check it before working on it
 per frame, the round trip, and the server's delivery time. Use it before and after any
 change.
 
-## Measured (2026-11-12, a MacBook to a Mac mini on macOS 15.6, same home network)
+## Measured (2026-11-12, a MacBook to a Mac mini, same home network)
 
 - **The network is not the bottleneck.** `tailscale ping` reaches the Mac mini directly over the
   home network (`via <LAN address>:41641`) in about 5 ms, and plain ping on the LAN says
@@ -16,7 +16,7 @@ change.
 - **A frame costs 46-61 ms**, from tuiview's request to the end of the Mac's update, as the
   status line showed. With 5 ms of network, most of it is the Mac encoding and sending the
   update, and tuiview decoding it.
-- **Measured against an animation (2026-11-12, a Mac mini on macOS 15.6 over Wi-Fi, an
+- **Measured against an animation (2026-11-12, a Mac mini over Wi-Fi, an
   824x1040 virtual display, a browser page animating at 60 fps).** Updates per second:
   - Zlib, the default: 30-36 full-window, 26-37 for a small moving square. The Mac
     re-sends about 0.35 MP per update either way, so its encoding sets the pace.
@@ -76,7 +76,7 @@ change.
    later. This is the biggest possible win and the biggest job: media negotiation,
    SRTP, a VideoToolbox decoder, and UDP ports 5900-5902 open between the Macs. Open
    Screen Sharing implements it (GPL; read it for the protocol, don't copy it). It
-   learns that a Mac offers it from an extended ServerInit, which a Mac on macOS 15.6
+   learns that a Mac offers it from an extended ServerInit, which a Mac
    does not send to tuiview's ClientInit.
 
 ## tuiview and the terminal
