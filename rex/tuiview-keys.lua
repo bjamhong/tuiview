@@ -6,8 +6,9 @@
 -- is tuiview, and leaves them as they were everywhere else. Load it from
 -- ~/.config/rex/init.lua (see SETUP.md, part 3), then run `rex config reload`.
 --
--- Keys passed to the Mac: Cmd+A, X, Z, Shift+Cmd+Z, F, S and C; Option and Command with
--- the arrows, with or without Shift; Option/Cmd+Backspace and Option+Delete. Cmd+V stays
+-- Keys passed to the Mac: Cmd+A, X, Z, Shift+Cmd+Z, F, S and C; Option with the arrows,
+-- with or without Shift; Cmd with the arrows, without Shift (Shift+Cmd+arrows stay Rex's,
+-- since they opened a side menu in other panes); Option/Cmd+Backspace and Option+Delete. Cmd+V stays
 -- Rex's paste: tuiview puts the pasted text on the Mac's clipboard and presses Cmd+V
 -- there itself. Add a key by adding a line to `keys` below.
 
@@ -38,7 +39,6 @@ do
     arrow("alt+" .. name, final, OPT)
     arrow("shift+alt+" .. name, final, OPT + SHIFT)
     arrow("cmd+" .. name, final, CMD)
-    arrow("shift+cmd+" .. name, final, CMD + SHIFT)
   end
   keys[#keys + 1] = { "alt+backspace", 127, "u", 1 + OPT }
   keys[#keys + 1] = { "cmd+backspace", 127, "u", 1 + CMD }
